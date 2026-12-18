@@ -74,6 +74,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   that starts the server from `genome-mcp --print-config` with only the system
   directories on PATH. Until a release carries the Intel pins and
   `--print-config`, those steps fail, correctly: they test what PyPI serves.
+- README and docs/troubleshooting.md cover installing on a Mac: there is no
+  `pip` command, Homebrew's Python refuses with `externally-managed-environment`,
+  and Homebrew's `python3` (3.15) is outside the supported range, which pip
+  reports only as `No matching distribution found`. The troubleshooting entry
+  saying torch has no Python 3.14 wheels is gone; the 3.14 install passes with
+  torch 2.15. The classifiers list Python 3.14, like `requires-python`. The
+  journal docstring says what identical replay means across devices: bitwise on
+  one device, within 2.2e-7 between Apple Silicon's GPU and its CPU, measured.
 
 ## [1.3.2] - 2026-11-02
 

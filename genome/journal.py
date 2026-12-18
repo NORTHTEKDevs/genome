@@ -19,11 +19,15 @@ default zero-LLM path.
 operators, parents, and graph edges are reproduced exactly; ``snapshot_hash``
 covers those. Embeddings are re-derived from content on replay rather than
 journaled (they are float arrays tied to a model version, and storing them would
-bloat the journal ~10x). For atomic memories re-embedding is identical by
-determinism of the local model; for synthesized records the replayed embedding is
-the content embedding, not the original recombined vector - stated here rather
-than discovered. Access statistics (accessed_at / access_count) are read-side
-state, not memory state, and are excluded from the hash.
+bloat the journal ~10x). For atomic memories re-embedding is bitwise identical on
+the same machine and device. Across devices it agrees to float error, not bitwise:
+measured on all-MiniLM-L6-v2, Apple Silicon's GPU (MPS, the default there) against
+its CPU differs by at most 2.2e-7, and x86_64 (under Rosetta 2) against arm64 by
+1.6e-7, cosine 1.0 in both cases. ``snapshot_hash`` excludes embeddings, so a
+replay on another machine still verifies. For synthesized records the replayed
+embedding is the content embedding, not the original recombined vector - stated
+here rather than discovered. Access statistics (accessed_at / access_count) are
+read-side state, not memory state, and are excluded from the hash.
 """
 
 # Copyright 2026 Northtek (FrostByte Digital LLC)

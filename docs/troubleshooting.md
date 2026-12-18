@@ -4,17 +4,24 @@ Common problems and their fixes.
 
 ## Installation
 
-### `torch` wheel fails to install on Python 3.14
+### `No matching distribution found for genome-memory`
 
-sentence-transformers depends on torch, which doesn't yet publish wheels for Python 3.14. **Fix:** use Python 3.11, 3.12, or 3.13.
+pip says this, and nothing about versions, when the Python running it is outside GENOME's range: 3.11 to 3.14. Homebrew's `python3` is 3.15 at the time of writing, and macOS's own `/usr/bin/python3` is 3.9. **Fix:** create the environment with a supported Python.
 
 ```bash
-pyenv install 3.12
-pyenv local 3.12
-python -m venv .venv
+python3 --version                 # outside 3.11-3.14?
+python3.12 -m venv .venv          # brew install python@3.12 if missing; or: uv venv -p 3.12
 source .venv/bin/activate
 pip install genome-memory
 ```
+
+### `error: externally-managed-environment` (macOS, Homebrew)
+
+Homebrew's Python refuses `pip install` outside a virtual environment (PEP 668). **Fix:** install into a venv as above. `--break-system-packages` would install into Homebrew's own Python, which a `brew upgrade` can then break.
+
+### `command not found: pip` (macOS)
+
+macOS and Homebrew provide `pip3`, not `pip`. Inside an activated venv, `pip` exists. Outside one, `python3 -m pip` always names the pip of the Python you are running.
 
 ### `ResolutionImpossible` installing on an Intel Mac
 

@@ -269,6 +269,18 @@ LLM-ingest memory system cannot do in principle:
 pip install genome-memory
 ```
 
+**On a Mac**, that line can fail three ways: there is no `pip` command (only `pip3`), Homebrew's
+Python refuses to install outside a virtual environment (`externally-managed-environment`), and
+Homebrew's `python3` can be newer than GENOME supports (3.11-3.14), which pip reports only as
+`No matching distribution found`. A virtual environment on Python 3.12 avoids all three:
+
+```bash
+python3.12 -m venv .venv && source .venv/bin/activate   # brew install python@3.12 if missing
+pip install genome-memory                                # or "genome-memory[mcp]"
+```
+
+With uv: `uv venv -p 3.12 && source .venv/bin/activate && uv pip install genome-memory`.
+
 **Intel Macs** need Python 3.11 or 3.12: PyTorch's last Intel Mac release (2.2.2) has no wheels
 for 3.13 or newer. There, GENOME installs NumPy 1.x and transformers 4.x, the newest releases
 torch 2.2.2 runs with.
