@@ -64,6 +64,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   get_embedding_dimension` on sentence-transformers 6. The provider uses the
   new name when the model has it (5.4 and later) and the old one before.
 - ruff no longer warns about a malformed `# noqa` in `tests/memory/test_temporal.py`.
+- `AsyncMemory` with an async LLM callable no longer emits
+  `DeprecationWarning: 'asyncio.iscoroutinefunction' is deprecated and slated
+  for removal in Python 3.16` on Python 3.14. It uses
+  `inspect.iscoroutinefunction`, which gives the same answer on 3.11 to 3.14
+  for every kind of callable compared.
 
 ### Changed
 
