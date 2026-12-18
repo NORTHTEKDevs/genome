@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **A cached embedding model loads with no network call on every
+  sentence-transformers release GENOME allows.** Since 1.3.0 the local
+  backend loads from the cache first (`local_files_only=True`), but that only
+  held for the releases CI installs. sentence-transformers 5.4 to 5.7 do not
+  pass the flag on to `AutoProcessor`, which under transformers 4.x then asks
+  the Hub for `processor_config.json`, a file the model does not have: with the
+  network blocked, the cache-first load raised and startup went to the network
+  anyway. 3.0 to 3.4.0 make one Hub request of their own (3.3.0 fails the load),
+  and 2.x has no `local_files_only` at all, so the cache-first load raised
+  `TypeError` and fell through to a normal load. A default install was never
+  affected: it resolves sentence-transformers 6 with transformers 5. pip picks
+  5.4 to 5.7 whenever something holds transformers below 5, which an Intel Mac
+  always does. GENOME now requires sentence-transformers 3.4.1 or later and
+  excludes 5.4 to 5.7. Measured with every socket blocked: 3.4.1, 4.0, 4.1,
+  5.0 to 5.3, 6.0 and 6.3 make no network call; 3.0.0 to 3.4.0, 5.4.0 and 5.7.0
+  each make one. The existing test
+  (`test_the_cached_default_model_loads_with_the_network_blocked`) fails on 5.7
+  and on 3.2.1 with transformers 4.57, and passes on 3.4.1 and 5.3.0.
+
+### Changed
+
+- CI runs the embedding tests with transformers 4.x on the sentence-transformers
+  floor (3.4.1) and on the release pip picks there (5.3.0 today).
+
 ## [1.3.2] - 2026-11-02
 
 ### Fixed

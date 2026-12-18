@@ -22,7 +22,11 @@ classifiers = [
 requires-python = ">=3.11,<3.15"
 dependencies = [
     "numpy>=1.26,<3.0",
-    "sentence-transformers>=2.7,<7.0",
+    # Measured with the network blocked: from 3.4.1 a cached model loads with no
+    # network call (3.0-3.4.0 make one, 3.3.0 fails, 2.x has no local_files_only).
+    # 5.4-5.7 call AutoProcessor without local_files_only, which goes to the Hub
+    # under transformers 4.x; pip picks them whenever transformers is held below 5.
+    "sentence-transformers>=3.4.1,<7.0,!=5.4.*,!=5.5.*,!=5.6.*,!=5.7.*",
     "scikit-learn>=1.4,<2.0",
     "rank-bm25>=0.2.2,<0.3",
 ]
