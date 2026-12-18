@@ -59,6 +59,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Python 3.12 and 3.11 under Rosetta 2, installed with pip: embeddings match
   Apple Silicon's to 1.6e-7, and the install canary passes. Intel Macs need
   Python 3.11 or 3.12, since torch 2.2.2 has no wheel for 3.13 or newer.
+- Loading the embedding model no longer prints `FutureWarning: The
+  get_sentence_embedding_dimension method has been renamed to
+  get_embedding_dimension` on sentence-transformers 6. The provider uses the
+  new name when the model has it (5.4 and later) and the old one before.
+- ruff no longer warns about a malformed `# noqa` in `tests/memory/test_temporal.py`.
 
 ### Changed
 

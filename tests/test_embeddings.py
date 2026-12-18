@@ -77,6 +77,30 @@ def test_a_model_not_on_disk_is_downloaded(monkeypatch):
     assert calls == [{"local_files_only": True}, {}], "a cold cache must fall back to a download"
 
 
+def test_the_dimension_comes_from_the_new_sentence_transformers_name(monkeypatch, recwarn):
+    """sentence-transformers 5.4 renamed get_sentence_embedding_dimension and
+    warns on the old name; releases before 5.4 have only the old one."""
+    _fake_sentence_transformers(monkeypatch, cached=True)
+    model = sys.modules["sentence_transformers"].SentenceTransformer
+
+    def old_name(self):
+        import warnings
+
+        warnings.warn("renamed to get_embedding_dimension", FutureWarning, stacklevel=2)
+        return 8
+
+    monkeypatch.setattr(model, "get_sentence_embedding_dimension", old_name)
+    monkeypatch.setattr(model, "get_embedding_dimension", lambda self: 8, raising=False)
+
+    assert EmbeddingProvider("some-org/some-model").dim == 8
+    assert not [w for w in recwarn if issubclass(w.category, FutureWarning)]
+
+
+def test_the_real_model_loads_without_a_deprecation_warning(recwarn):
+    assert EmbeddingProvider().dim == 384
+    assert not [w for w in recwarn if "get_sentence_embedding_dimension" in str(w.message)]
+
+
 def test_a_failed_download_reports_the_download_error(monkeypatch):
     """With no cache and no network the user needs the network error, not the
     cache miss that preceded it."""

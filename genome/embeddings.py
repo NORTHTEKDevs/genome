@@ -59,7 +59,11 @@ class _SentenceTransformerBackend:
             self._model = SentenceTransformer(model_name, local_files_only=True)
         except Exception:  # noqa: BLE001 -- any local miss means: try the normal load
             self._model = SentenceTransformer(model_name)
-        self.dim = self._model.get_sentence_embedding_dimension()
+        # sentence-transformers 5.4 renamed get_sentence_embedding_dimension and
+        # warns (FutureWarning) on every load that uses the old name; releases
+        # before 5.4 have only the old one.
+        get_dim = getattr(self._model, "get_embedding_dimension", None)
+        self.dim = get_dim() if get_dim else self._model.get_sentence_embedding_dimension()
 
     def encode(self, text: str) -> np.ndarray:
         return self._model.encode(text, convert_to_numpy=True)
