@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **`genome-mcp --print-config` prints a client config that starts the server
+  wherever GENOME is installed.** The README's `{"command": "genome-mcp"}`
+  works only when `genome-mcp` is on the PATH the client starts servers with.
+  Installed in a virtual environment, which Homebrew's Python requires on a
+  Mac, it is not: measured with Claude Desktop 19 on macOS, servers get the
+  login shell's PATH, on which Homebrew's `uvx` is found and a venv's
+  `genome-mcp` is not. The new flag prints the `mcpServers` block
+  with the interpreter GENOME is installed in, by absolute path, run as
+  `python -P -m genome.mcp.server`; `-P` stops a stray `mcp.py` in the
+  client's working directory from shadowing the SDK. Run under uvx, it prints
+  the uvx command by absolute path instead, since uvx environments live in
+  uv's cache and `uv cache clean` deletes them. A relative `GENOME_MCP_DB` is
+  written out as an absolute path. A test starts the printed entry with only
+  the system directories on PATH, from a directory holding an `mcp.py`, and
+  completes the MCP handshake. README and docs/troubleshooting.md cover it.
+
 ### Fixed
 
 - **A cached embedding model loads with no network call on every
@@ -47,6 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - CI runs the embedding tests with transformers 4.x on the sentence-transformers
   floor (3.4.1) and on the release pip picks there (5.3.0 today).
 - The test matrix has an Intel Mac leg (`macos-15-intel`, Python 3.12).
+- `genome-mcp` warns about arguments it does not recognise and starts anyway,
+  as before. It used to ignore them silently.
+- The mcp 1.x CI job also runs the `--print-config` tests, one of which starts
+  the server from the printed config.
 
 ## [1.3.2] - 2026-11-02
 

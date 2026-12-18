@@ -154,6 +154,11 @@ pip install "genome-memory[mcp]"
 
 Or zero-install via uv: `{ "command": "uvx", "args": ["--from", "genome-memory[mcp]", "genome-mcp"] }`
 
+Installed in a virtual environment (as on a Mac, see [Install](#install)), `genome-mcp` is on
+PATH only while that environment is active, so a client such as Claude Desktop cannot find it.
+Run `genome-mcp --print-config` and paste what it prints instead: the same block with absolute
+paths. [Details ↓](#use-it-as-an-mcp-server-fully-local-memory-for-any-agent)
+
 Tools the agent gets: **`remember`**, **`recall`**, **`forget`**, **`reset_memories`**.
 Memories persist locally in `~/.genome/memories.db`. [Full MCP details ↓](#use-it-as-an-mcp-server-fully-local-memory-for-any-agent)
 
@@ -323,6 +328,32 @@ pip install "genome-memory[mcp]"
   }
 }
 ```
+
+That works when `genome-mcp` is on the PATH the client starts servers with. **Installed in a
+virtual environment** (which Homebrew's Python requires on a Mac), it is on PATH only while
+that environment is active in a terminal, so a client such as Claude Desktop does not find it
+and the server never starts. Print a config with absolute paths instead:
+
+```bash
+genome-mcp --print-config
+```
+
+```json
+{
+  "mcpServers": {
+    "genome": {
+      "command": "/Users/you/genome/.venv/bin/python",
+      "args": ["-P", "-m", "genome.mcp.server"]
+    }
+  }
+}
+```
+
+It names the interpreter GENOME is installed in, so it is right for a venv, pipx, Homebrew or
+a system install, on every OS; run under uvx, it prints the `uvx` entry by absolute path
+instead. If `GENOME_MCP_DB` is set, the entry carries it as an absolute path. Paste the block
+into `~/Library/Application Support/Claude/claude_desktop_config.json` (Claude Desktop:
+Settings > Developer > Edit Config) and restart the app.
 
 Tools the agent gets: **`remember`** (store a fact/preference, local + 0 LLM), **`recall`**
 (semantic search), **`forget`** (delete the memory matching a query), **`reset_memories`**

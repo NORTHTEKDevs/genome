@@ -136,8 +136,15 @@ jobs:
       - name: Confirm an mcp 1.x SDK and pydantic 2.14 or newer got installed
         run: python -c "import importlib.metadata as m; from packaging.version import Version; v, p = m.version('mcp'), m.version('pydantic'); print('mcp', v, 'pydantic', p); assert v.startswith('1.'), v; assert Version(p) >= Version('2.14'), p"
 
+      # test_mcp_config.py starts the server in a subprocess, which loads the model
+      - name: Cache HuggingFace model
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/huggingface
+          key: ubuntu-latest-hf-all-MiniLM-L6-v2
+
       - name: Run the MCP server tests
-        run: pytest tests/test_mcp_server.py tests/test_mcp_forget.py -v
+        run: pytest tests/test_mcp_server.py tests/test_mcp_forget.py tests/test_mcp_config.py -v
 
   # Separate job: a default install resolves sentence-transformers 6 with
   # transformers 5, so the other job never loads the model through the older

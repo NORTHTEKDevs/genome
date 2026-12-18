@@ -38,6 +38,19 @@ You imported `PostgresMemoryStore` without installing the extra.
 mcp 1.21.0 and older cannot be imported with pydantic 2.14 or newer. GENOME 1.3.2 and later require mcp 1.21.1 or newer, so upgrading fixes it.
 **Fix:** `pip install -U "genome-memory[mcp]"`. That moves mcp to its newest release; add `"mcp<2"` to stay on 1.x. If another package in the environment needs mcp below 1.21.1, skip the upgrade and keep pydantic below 2.14 instead: `pip install "pydantic<2.14"`.
 
+### An MCP client cannot start `genome-mcp` (GENOME in a virtual environment)
+
+A client starts the server with its own PATH, and a virtual environment's `bin` directory is on PATH only while the environment is active in a terminal, so `"command": "genome-mcp"` names nothing the client can find. Measured with Claude Desktop 19 on macOS: it passes servers the login shell's PATH, on which Homebrew's `uvx` is found and a venv's `genome-mcp` is not.
+**Fix:** run `genome-mcp --print-config` and paste its output into `~/Library/Application Support/Claude/claude_desktop_config.json`, then restart the app. It names the interpreter by absolute path. On a GENOME older than the release that added the flag, write the same entry by hand, with the interpreter from the environment GENOME is installed in:
+
+```bash
+python -c "import sys; print(sys.executable)"   # use this as "command"
+```
+
+```json
+{ "mcpServers": { "genome": { "command": "/absolute/path/to/python", "args": ["-P", "-m", "genome.mcp.server"] } } }
+```
+
 ## First-run
 
 ### Embedding model download hangs or fails
