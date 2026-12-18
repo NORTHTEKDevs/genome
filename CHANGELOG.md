@@ -22,16 +22,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   affected: it resolves sentence-transformers 6 with transformers 5. pip picks
   5.4 to 5.7 whenever something holds transformers below 5, which an Intel Mac
   always does. GENOME now requires sentence-transformers 3.4.1 or later and
-  excludes 5.4 to 5.7. Measured with every socket blocked: 3.4.1, 4.0, 4.1,
-  5.0 to 5.3, 6.0 and 6.3 make no network call; 3.0.0 to 3.4.0, 5.4.0 and 5.7.0
-  each make one. The existing test
+  excludes 5.4 to 5.7. Measured with every socket blocked, on transformers
+  4.57 (5.27 for 6.x): 3.4.1, 4.0, 4.1, 5.0 to 5.3, 6.0 and 6.3 make no network
+  call; 3.0.0 to 3.4.0, 5.4.0 and 5.7.0 each make one. The existing test
   (`test_the_cached_default_model_loads_with_the_network_blocked`) fails on 5.7
   and on 3.2.1 with transformers 4.57, and passes on 3.4.1 and 5.3.0.
+- **`genome-memory` installs and runs on Intel Macs.** PyTorch publishes no
+  macOS x86_64 wheel after 2.2.2, so pip paired torch 2.2.2 with NumPy 2 and
+  transformers 5, which it cannot run with. The install reported success and
+  `Memory()` then failed with `NameError: name 'nn' is not defined`. With the
+  `mcp` extra the install failed outright: mcp needs cryptography, whose
+  releases from 49.0.0 have no Intel Mac wheel, and building it needs Rust and
+  OpenSSL. On Intel Macs only, GENOME now requires `numpy<2`,
+  `transformers<5` and `sentence-transformers<6`, and the `mcp`, `dev` and
+  `all` extras require `cryptography<49`. Every other platform resolves exactly
+  as before (compared for Python 3.11 to 3.14 on macOS arm64, Linux and
+  Windows, with the `mcp` extra and with all extras). Verified on x86_64
+  Python 3.12 and 3.11 under Rosetta 2, installed with pip: embeddings match
+  Apple Silicon's to 1.6e-7, and the install canary passes. Intel Macs need
+  Python 3.11 or 3.12, since torch 2.2.2 has no wheel for 3.13 or newer.
 
 ### Changed
 
 - CI runs the embedding tests with transformers 4.x on the sentence-transformers
   floor (3.4.1) and on the release pip picks there (5.3.0 today).
+- The test matrix has an Intel Mac leg (`macos-15-intel`, Python 3.12).
 
 ## [1.3.2] - 2026-11-02
 

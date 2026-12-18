@@ -27,6 +27,12 @@ jobs:
             python-version: "3.12"
           - os: macos-latest
             python-version: "3.12"
+          # Intel Mac. PyTorch has no Intel Mac wheel after 2.2.2, so this leg
+          # resolves a stack no other leg sees: torch 2.2.2, NumPy 1.x and
+          # transformers 4.x. macos-15-intel is the last x86_64 runner GitHub
+          # publishes (supported until August 2027).
+          - os: macos-15-intel
+            python-version: "3.12"
 
     steps:
       - uses: actions/checkout@v7

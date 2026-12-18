@@ -16,6 +16,14 @@ source .venv/bin/activate
 pip install genome-memory
 ```
 
+### `ResolutionImpossible` installing on an Intel Mac
+
+PyTorch publishes no Intel Mac (x86_64) wheels after 2.2.2, and 2.2.2 has wheels for Python 3.8 to 3.12 only, so on Python 3.13 or 3.14 there is no torch to install. **Fix:** use Python 3.11 or 3.12. `python3 -c "import platform; print(platform.machine())"` prints `x86_64` on an Intel Mac, or under Rosetta.
+
+### `NameError: name 'nn' is not defined` on an Intel Mac
+
+GENOME 1.3.2 and older let pip pair torch 2.2.2, the last Intel Mac release, with NumPy 2 and transformers 5, which it cannot run with: the install succeeded and `Memory()` failed, after `A module that was compiled using NumPy 1.x cannot be run in NumPy 2` and `Disabling PyTorch because PyTorch >= 2.6 is required`. **Fix:** upgrade GENOME, which pins the working set on Intel Macs. On an older GENOME, pin it yourself: `pip install "numpy<2" "transformers<5" "sentence-transformers>=3.4.1,<5.4"`, and `"cryptography<49"` with the `mcp` extra.
+
 ### `ImportError: genome-memory[postgres] requires psycopg`
 
 You imported `PostgresMemoryStore` without installing the extra.

@@ -264,6 +264,10 @@ LLM-ingest memory system cannot do in principle:
 pip install genome-memory
 ```
 
+**Intel Macs** need Python 3.11 or 3.12: PyTorch's last Intel Mac release (2.2.2) has no wheels
+for 3.13 or newer. There, GENOME installs NumPy 1.x and transformers 4.x, the newest releases
+torch 2.2.2 runs with.
+
 The default embedder is local (`sentence-transformers/all-MiniLM-L6-v2`) - no API key,
 works offline; the first run downloads the ~90 MB model once. OpenAI embeddings are
 optional for higher-dimensional retrieval.
