@@ -27,6 +27,12 @@ jobs:
             python-version: "3.12"
           - os: macos-latest
             python-version: "3.12"
+          # Intel Mac. PyTorch has no Intel Mac wheel after 2.2.2, so this leg
+          # resolves a stack no other leg sees: torch 2.2.2, NumPy 1.x and
+          # transformers 4.x. macos-15-intel is the last x86_64 runner GitHub
+          # publishes (supported until August 2027).
+          - os: macos-15-intel
+            python-version: "3.12"
 
     steps:
       - uses: actions/checkout@v7
@@ -130,5 +136,50 @@ jobs:
       - name: Confirm an mcp 1.x SDK and pydantic 2.14 or newer got installed
         run: python -c "import importlib.metadata as m; from packaging.version import Version; v, p = m.version('mcp'), m.version('pydantic'); print('mcp', v, 'pydantic', p); assert v.startswith('1.'), v; assert Version(p) >= Version('2.14'), p"
 
+      # test_mcp_config.py starts the server in a subprocess, which loads the model
+      - name: Cache HuggingFace model
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/huggingface
+          key: ubuntu-latest-hf-all-MiniLM-L6-v2
+
       - name: Run the MCP server tests
-        run: pytest tests/test_mcp_server.py tests/test_mcp_forget.py -v
+        run: pytest tests/test_mcp_server.py tests/test_mcp_forget.py tests/test_mcp_config.py -v
+
+  # Separate job: a default install resolves sentence-transformers 6 with
+  # transformers 5, so the other job never loads the model through the older
+  # releases pyproject allows. Two ranges of those contacted the Hub for a model
+  # already cached, and nothing noticed. Covers the floor, and the release pip
+  # picks when something holds transformers below 5 (an Intel Mac always does).
+  test-st-compat:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        st: ["sentence-transformers==3.4.1", "sentence-transformers"]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install package with ${{ matrix.st }} and transformers<5
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" "${{ matrix.st }}" "transformers<5"
+
+      - name: Cache HuggingFace model
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/huggingface
+          key: ubuntu-latest-hf-all-MiniLM-L6-v2
+
+      - name: Confirm transformers 4.x and show the sentence-transformers release
+        run: python -c "import sentence_transformers as s, transformers as t; print('sentence-transformers', s.__version__, 'transformers', t.__version__); assert t.__version__.startswith('4.'), t.__version__"
+
+      - name: Run the embedding tests (cached model, network blocked)
+        run: pytest tests/test_embeddings.py -v

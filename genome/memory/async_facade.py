@@ -16,6 +16,7 @@ or async `llm_call` for LLMExtractor -- if async, we await it directly.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import threading
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -106,7 +107,10 @@ class _AsyncAdaptingExtractor:
 
 
 def _is_coroutine_fn(fn: Any) -> bool:
-    return asyncio.iscoroutinefunction(fn)
+    # asyncio.iscoroutinefunction is deprecated from Python 3.14 and goes in 3.16.
+    # inspect's answers the same on 3.11-3.14 for plain and async functions,
+    # bound methods, partials, AsyncMock and MagicMock (compared on each).
+    return inspect.iscoroutinefunction(fn)
 
 
 class AsyncMemory:

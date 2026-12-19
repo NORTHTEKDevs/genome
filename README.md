@@ -154,6 +154,11 @@ pip install "genome-memory[mcp]"
 
 Or zero-install via uv: `{ "command": "uvx", "args": ["--from", "genome-memory[mcp]", "genome-mcp"] }`
 
+Installed in a virtual environment (as on a Mac, see [Install](#install)), `genome-mcp` is on
+PATH only while that environment is active, so a client such as Claude Desktop cannot find it.
+Run `genome-mcp --print-config` and paste what it prints instead: the same block with absolute
+paths. [Details ↓](#use-it-as-an-mcp-server-fully-local-memory-for-any-agent)
+
 Tools the agent gets: **`remember`**, **`recall`**, **`forget`**, **`reset_memories`**.
 Memories persist locally in `~/.genome/memories.db`. [Full MCP details ↓](#use-it-as-an-mcp-server-fully-local-memory-for-any-agent)
 
@@ -264,6 +269,22 @@ LLM-ingest memory system cannot do in principle:
 pip install genome-memory
 ```
 
+**On a Mac**, that line can fail three ways: there is no `pip` command (only `pip3`), Homebrew's
+Python refuses to install outside a virtual environment (`externally-managed-environment`), and
+Homebrew's `python3` can be newer than GENOME supports (3.11-3.14), which pip reports only as
+`No matching distribution found`. A virtual environment on Python 3.12 avoids all three:
+
+```bash
+python3.12 -m venv .venv && source .venv/bin/activate   # brew install python@3.12 if missing
+pip install genome-memory                                # or "genome-memory[mcp]"
+```
+
+With uv: `uv venv -p 3.12 && source .venv/bin/activate && uv pip install genome-memory`.
+
+**Intel Macs** need Python 3.11 or 3.12: PyTorch's last Intel Mac release (2.2.2) has no wheels
+for 3.13 or newer. There, GENOME installs NumPy 1.x and transformers 4.x, the newest releases
+torch 2.2.2 runs with.
+
 The default embedder is local (`sentence-transformers/all-MiniLM-L6-v2`) - no API key,
 works offline; the first run downloads the ~90 MB model once. OpenAI embeddings are
 optional for higher-dimensional retrieval.
@@ -319,6 +340,32 @@ pip install "genome-memory[mcp]"
   }
 }
 ```
+
+That works when `genome-mcp` is on the PATH the client starts servers with. **Installed in a
+virtual environment** (which Homebrew's Python requires on a Mac), it is on PATH only while
+that environment is active in a terminal, so a client such as Claude Desktop does not find it
+and the server never starts. Print a config with absolute paths instead:
+
+```bash
+genome-mcp --print-config
+```
+
+```json
+{
+  "mcpServers": {
+    "genome": {
+      "command": "/Users/you/genome/.venv/bin/python",
+      "args": ["-P", "-m", "genome.mcp.server"]
+    }
+  }
+}
+```
+
+It names the interpreter GENOME is installed in, so it is right for a venv, pipx, Homebrew or
+a system install, on every OS; run under uvx, it prints the `uvx` entry by absolute path
+instead. If `GENOME_MCP_DB` is set, the entry carries it as an absolute path. Paste the block
+into `~/Library/Application Support/Claude/claude_desktop_config.json` (Claude Desktop:
+Settings > Developer > Edit Config) and restart the app.
 
 Tools the agent gets: **`remember`** (store a fact/preference, local + 0 LLM), **`recall`**
 (semantic search), **`forget`** (delete the memory matching a query), **`reset_memories`**

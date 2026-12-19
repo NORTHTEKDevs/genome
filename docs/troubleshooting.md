@@ -4,17 +4,32 @@ Common problems and their fixes.
 
 ## Installation
 
-### `torch` wheel fails to install on Python 3.14
+### `No matching distribution found for genome-memory`
 
-sentence-transformers depends on torch, which doesn't yet publish wheels for Python 3.14. **Fix:** use Python 3.11, 3.12, or 3.13.
+pip says this, and nothing about versions, when the Python running it is outside GENOME's range: 3.11 to 3.14. Homebrew's `python3` is 3.15 at the time of writing, and macOS's own `/usr/bin/python3` is 3.9. **Fix:** create the environment with a supported Python.
 
 ```bash
-pyenv install 3.12
-pyenv local 3.12
-python -m venv .venv
+python3 --version                 # outside 3.11-3.14?
+python3.12 -m venv .venv          # brew install python@3.12 if missing; or: uv venv -p 3.12
 source .venv/bin/activate
 pip install genome-memory
 ```
+
+### `error: externally-managed-environment` (macOS, Homebrew)
+
+Homebrew's Python refuses `pip install` outside a virtual environment (PEP 668). **Fix:** install into a venv as above. `--break-system-packages` would install into Homebrew's own Python, which a `brew upgrade` can then break.
+
+### `command not found: pip` (macOS)
+
+macOS and Homebrew provide `pip3`, not `pip`. Inside an activated venv, `pip` exists. Outside one, `python3 -m pip` always names the pip of the Python you are running.
+
+### `ResolutionImpossible` installing on an Intel Mac
+
+PyTorch publishes no Intel Mac (x86_64) wheels after 2.2.2, and 2.2.2 has wheels for Python 3.8 to 3.12 only, so on Python 3.13 or 3.14 there is no torch to install. **Fix:** use Python 3.11 or 3.12. `python3 -c "import platform; print(platform.machine())"` prints `x86_64` on an Intel Mac, or under Rosetta.
+
+### `NameError: name 'nn' is not defined` on an Intel Mac
+
+GENOME 1.3.2 and older let pip pair torch 2.2.2, the last Intel Mac release, with NumPy 2 and transformers 5, which it cannot run with: the install succeeded and `Memory()` failed, after `A module that was compiled using NumPy 1.x cannot be run in NumPy 2` and `Disabling PyTorch because PyTorch >= 2.6 is required`. **Fix:** upgrade GENOME, which pins the working set on Intel Macs. On an older GENOME, pin it yourself: `pip install "numpy<2" "transformers<5" "sentence-transformers>=3.4.1,<5.4"`, and `"cryptography<49"` with the `mcp` extra.
 
 ### `ImportError: genome-memory[postgres] requires psycopg`
 
@@ -29,6 +44,19 @@ You imported `PostgresMemoryStore` without installing the extra.
 
 mcp 1.21.0 and older cannot be imported with pydantic 2.14 or newer. GENOME 1.3.2 and later require mcp 1.21.1 or newer, so upgrading fixes it.
 **Fix:** `pip install -U "genome-memory[mcp]"`. That moves mcp to its newest release; add `"mcp<2"` to stay on 1.x. If another package in the environment needs mcp below 1.21.1, skip the upgrade and keep pydantic below 2.14 instead: `pip install "pydantic<2.14"`.
+
+### An MCP client cannot start `genome-mcp` (GENOME in a virtual environment)
+
+A client starts the server with its own PATH, and a virtual environment's `bin` directory is on PATH only while the environment is active in a terminal, so `"command": "genome-mcp"` names nothing the client can find. Measured with Claude Desktop 19 on macOS: it passes servers the login shell's PATH, on which Homebrew's `uvx` is found and a venv's `genome-mcp` is not.
+**Fix:** run `genome-mcp --print-config` and paste its output into `~/Library/Application Support/Claude/claude_desktop_config.json`, then restart the app. It names the interpreter by absolute path. On a GENOME older than the release that added the flag, write the same entry by hand, with the interpreter from the environment GENOME is installed in:
+
+```bash
+python -c "import sys; print(sys.executable)"   # use this as "command"
+```
+
+```json
+{ "mcpServers": { "genome": { "command": "/absolute/path/to/python", "args": ["-P", "-m", "genome.mcp.server"] } } }
+```
 
 ## First-run
 

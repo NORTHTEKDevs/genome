@@ -5,6 +5,89 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **`genome-mcp --print-config` prints a client config that starts the server
+  wherever GENOME is installed.** The README's `{"command": "genome-mcp"}`
+  works only when `genome-mcp` is on the PATH the client starts servers with.
+  Installed in a virtual environment, which Homebrew's Python requires on a
+  Mac, it is not: measured with Claude Desktop 19 on macOS, servers get the
+  login shell's PATH, on which Homebrew's `uvx` is found and a venv's
+  `genome-mcp` is not. The new flag prints the `mcpServers` block
+  with the interpreter GENOME is installed in, by absolute path, run as
+  `python -P -m genome.mcp.server`; `-P` stops a stray `mcp.py` in the
+  client's working directory from shadowing the SDK. Run under uvx, it prints
+  the uvx command by absolute path instead, since uvx environments live in
+  uv's cache and `uv cache clean` deletes them. A relative `GENOME_MCP_DB` is
+  written out as an absolute path. A test starts the printed entry with only
+  the system directories on PATH, from a directory holding an `mcp.py`, and
+  completes the MCP handshake. README and docs/troubleshooting.md cover it.
+
+### Fixed
+
+- **A cached embedding model loads with no network call on every
+  sentence-transformers release GENOME allows.** Since 1.3.0 the local
+  backend loads from the cache first (`local_files_only=True`), but that only
+  held for the releases CI installs. sentence-transformers 5.4 to 5.7 do not
+  pass the flag on to `AutoProcessor`, which under transformers 4.x then asks
+  the Hub for `processor_config.json`, a file the model does not have: with the
+  network blocked, the cache-first load raised and startup went to the network
+  anyway. 3.0 to 3.4.0 make one Hub request of their own (3.3.0 fails the load),
+  and 2.x has no `local_files_only` at all, so the cache-first load raised
+  `TypeError` and fell through to a normal load. A default install was never
+  affected: it resolves sentence-transformers 6 with transformers 5. pip picks
+  5.4 to 5.7 whenever something holds transformers below 5, which an Intel Mac
+  always does. GENOME now requires sentence-transformers 3.4.1 or later and
+  excludes 5.4 to 5.7. Measured with every socket blocked, on transformers
+  4.57 (5.27 for 6.x): 3.4.1, 4.0, 4.1, 5.0 to 5.3, 6.0 and 6.3 make no network
+  call; 3.0.0 to 3.4.0, 5.4.0 and 5.7.0 each make one. The existing test
+  (`test_the_cached_default_model_loads_with_the_network_blocked`) fails on 5.7
+  and on 3.2.1 with transformers 4.57, and passes on 3.4.1 and 5.3.0.
+- **`genome-memory` installs and runs on Intel Macs.** PyTorch publishes no
+  macOS x86_64 wheel after 2.2.2, so pip paired torch 2.2.2 with NumPy 2 and
+  transformers 5, which it cannot run with. The install reported success and
+  `Memory()` then failed with `NameError: name 'nn' is not defined`. With the
+  `mcp` extra the install failed outright: mcp needs cryptography, whose
+  releases from 49.0.0 have no Intel Mac wheel, and building it needs Rust and
+  OpenSSL. On Intel Macs only, GENOME now requires `numpy<2`,
+  `transformers<5` and `sentence-transformers<6`, and the `mcp`, `dev` and
+  `all` extras require `cryptography<49`. Every other platform resolves exactly
+  as before (compared for Python 3.11 to 3.14 on macOS arm64, Linux and
+  Windows, with the `mcp` extra and with all extras). Verified on x86_64
+  Python 3.12 and 3.11 under Rosetta 2, installed with pip: embeddings match
+  Apple Silicon's to 1.6e-7, and the install canary passes. Intel Macs need
+  Python 3.11 or 3.12, since torch 2.2.2 has no wheel for 3.13 or newer.
+- Loading the embedding model no longer prints `FutureWarning: The
+  get_sentence_embedding_dimension method has been renamed to
+  get_embedding_dimension` on sentence-transformers 6. The provider uses the
+  new name when the model has it (5.4 and later) and the old one before.
+- ruff no longer warns about a malformed `# noqa` in `tests/memory/test_temporal.py`.
+- `AsyncMemory` with an async LLM callable no longer emits
+  `DeprecationWarning: 'asyncio.iscoroutinefunction' is deprecated and slated
+  for removal in Python 3.16` on Python 3.14. It uses
+  `inspect.iscoroutinefunction`, which gives the same answer on 3.11 to 3.14
+  for every kind of callable compared.
+
+### Changed
+
+- CI runs the embedding tests with transformers 4.x on the sentence-transformers
+  floor (3.4.1) and on the release pip picks there (5.3.0 today).
+- The test matrix has an Intel Mac leg (`macos-15-intel`, Python 3.12).
+- `genome-mcp` warns about arguments it does not recognise and starts anyway,
+  as before. It used to ignore them silently.
+- The mcp 1.x CI job also runs the `--print-config` tests, one of which starts
+  the server from the printed config.
+- README and docs/troubleshooting.md cover installing on a Mac: there is no
+  `pip` command, Homebrew's Python refuses with `externally-managed-environment`,
+  and Homebrew's `python3` (3.15) is outside the supported range, which pip
+  reports only as `No matching distribution found`. The troubleshooting entry
+  saying torch has no Python 3.14 wheels is gone; the 3.14 install passes with
+  torch 2.15. The classifiers list Python 3.14, like `requires-python`. The
+  journal docstring says what identical replay means across devices: bitwise on
+  one device, within 2.2e-7 between Apple Silicon's GPU and its CPU, measured.
+
 ## [1.3.2] - 2026-11-02
 
 ### Fixed

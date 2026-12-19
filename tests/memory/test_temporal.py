@@ -208,7 +208,7 @@ def test_entity_timeline_returns_newest_first(mem):
 
 def test_entity_timeline_respects_user_id_scope(mem):
     alice = _make_entity(mem, "Alice", user_id="u1")
-    _make_entity(mem, "Alice", user_id="u2")  # noqa: different entity, same name
+    _make_entity(mem, "Alice", user_id="u2")  # different entity, same name
     record_fact(mem, alice.id, "lives_in", "NYC")
 
     # Wrong scope -> empty

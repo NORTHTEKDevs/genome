@@ -10,12 +10,16 @@ Cursor, ...) and the agent gets persistent memory across sessions.
 
 Storage: `$GENOME_MCP_DB` if set, else `~/.genome/memories.db` (created on first use).
 Run:     `genome-mcp`  (stdio transport)  or  `python -m genome.mcp.server`
+Config:  `genome-mcp --print-config` prints the client config for this install
 """
 # No `from __future__ import annotations` in this module: mcp 1.7-1.13 call
 # issubclass() on every tool parameter's annotation, the strings that import
 # produces make it raise TypeError, and the server could not start there.
 
+import argparse
+import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -157,7 +161,83 @@ def reset_memories(user_id: str = "default") -> str:
     return f"Cleared {n} memories for user '{user_id}'."
 
 
-def main() -> None:
+def _uv_cache_env() -> str | None:
+    """The uv executable, when this interpreter is a uvx environment in uv's cache.
+
+    uvx runs tools from environments under `uv cache dir`, which `uv cache clean`
+    deletes, so an absolute path into one stops working without warning. uv sets
+    `UV` to its own executable for everything it runs.
+    """
+    uv = os.environ.get("UV")
+    if not uv:
+        return None
+    try:
+        cache = subprocess.run(
+            [uv, "cache", "dir"], capture_output=True, text=True, timeout=10, check=True
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if cache and Path(sys.prefix).resolve().is_relative_to(Path(cache).resolve()):
+        return uv
+    return None
+
+
+def client_config() -> dict:
+    """The `mcpServers` entry that starts this install of the server.
+
+    Every path is absolute. A client starts the server with its own PATH, which
+    holds a virtual environment's bin directory only while that environment is
+    active in a terminal, so `genome-mcp` installed in a venv is not found by
+    name and the server never starts. (Measured with Claude Desktop 19 on macOS:
+    it passes servers the login shell's PATH, on which Homebrew's `uvx` is found
+    and a venv's `genome-mcp` is not.) `sys.executable` is the interpreter GENOME
+    is installed in, so `<it> -P -m genome.mcp.server` starts the same server
+    under any PATH, from a venv, pipx, Homebrew or a system install, on every OS.
+    A uvx environment is the exception (see `_uv_cache_env`): for it the entry
+    runs uvx itself, by absolute path, on the same Python version.
+
+    `-P` (Python 3.11+) keeps `-m` from putting the working directory first on
+    sys.path: started from a directory holding an `mcp.py`, the server imported
+    that file instead of the SDK and exited.
+    """
+    uv = _uv_cache_env()
+    if uv:
+        uvx = Path(uv).with_name("uvx" + Path(uv).suffix)
+        command, prefix = (str(uvx), []) if uvx.exists() else (uv, ["tool", "run"])
+        python = f"{sys.version_info.major}.{sys.version_info.minor}"
+        server = {
+            "command": command,
+            "args": [*prefix, "--python", python, "--from", "genome-memory[mcp]", "genome-mcp"],
+        }
+    else:
+        server = {"command": sys.executable, "args": ["-P", "-m", "genome.mcp.server"]}
+    db = os.environ.get("GENOME_MCP_DB")
+    if db:
+        # A client starts the server in its own working directory (often `/`),
+        # and without the variable unless the config carries it.
+        server["env"] = {"GENOME_MCP_DB": str(Path(db).expanduser().resolve())}
+    return {"mcpServers": {"genome": server}}
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        prog="genome-mcp",
+        description="GENOME MCP server: fully-local agent memory over stdio.",
+    )
+    parser.add_argument(
+        "--print-config",
+        action="store_true",
+        help="print the mcpServers JSON that starts this install, with absolute paths, and exit",
+    )
+    # Arguments were ignored before this parser existed, so an unknown one in a
+    # client config warns instead of stopping a server that used to start.
+    args, unknown = parser.parse_known_args(argv)
+    if args.print_config:
+        print(json.dumps(client_config(), indent=2))
+        return
+    if unknown:
+        print(f"genome-mcp: ignoring unknown arguments: {' '.join(unknown)}", file=sys.stderr)
+
     # Load the embedder and its full import graph (torch, sentence-transformers,
     # sklearn, scipy) on the MAIN thread before the event loop starts. FastMCP
     # (and MCPServer in mcp 2.x) runs sync tools in a worker thread, and importing scipy/sklearn inside
