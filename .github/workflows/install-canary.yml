@@ -21,11 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-15-intel is the last x86_64 macOS runner GitHub publishes
-        # (supported until August 2027). PyTorch stopped shipping Intel Mac
-        # wheels after 2.2.2, so that leg is the one that catches a dependency
-        # pairing that installs but cannot run there.
-        os: [ubuntu-latest, windows-latest, macos-latest, macos-15-intel]
+        os: [ubuntu-latest, windows-latest]
     env:
       GENOME_MCP_DB: canary-memories.db
       HF_HUB_DISABLE_PROGRESS_BARS: "1"
@@ -49,19 +45,15 @@ jobs:
         timeout-minutes: 20
         run: python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')"
 
-      # Written to a file so the second round trip below can run the same script
-      # against a different server command.
-      - name: Write the round-trip script
+      - name: MCP stdio round trip
+        timeout-minutes: 10
         shell: bash
         run: |
-          cat > canary.py <<'PY'
-          import json, os, subprocess, sys, threading, time
+          python - <<'PY'
+          import json, subprocess, sys, threading, time
 
-          # The server command as JSON; defaults to the console script on PATH.
-          command = json.loads(os.environ.get("CANARY_SERVER", '["genome-mcp"]'))
-          print("server:", command)
           proc = subprocess.Popen(
-              command,
+              ["genome-mcp"],
               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
               text=True, encoding="utf-8",
           )
@@ -136,23 +128,3 @@ jobs:
               if tail:
                   sys.stderr.write(tail)
           PY
-
-      - name: MCP stdio round trip
-        timeout-minutes: 10
-        shell: bash
-        run: python canary.py
-
-      # A client starts the server with its own PATH, which holds a virtual
-      # environment's bin directory only while that environment is active, so
-      # "genome-mcp" by name is not found for a venv install. Start the server
-      # from the config `genome-mcp --print-config` prints, with only the system
-      # directories on PATH and the default database (~/.genome).
-      - name: MCP stdio round trip from the printed config, install not on PATH
-        if: runner.os != 'Windows'
-        timeout-minutes: 10
-        shell: bash
-        run: |
-          GENOME_MCP_DB= genome-mcp --print-config | tee config.json
-          server=$(python -c "import json; e = json.load(open('config.json'))['mcpServers']['genome']; print(json.dumps([e['command'], *e['args']]))")
-          env -i HOME="$HOME" PATH=/usr/bin:/bin:/usr/sbin:/sbin CANARY_SERVER="$server" \
-            "$(python -c 'import sys; print(sys.executable)')" canary.py

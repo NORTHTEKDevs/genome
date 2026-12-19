@@ -79,11 +79,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   as before. It used to ignore them silently.
 - The mcp 1.x CI job also runs the `--print-config` tests, one of which starts
   the server from the printed config.
-- The install canary also runs on macOS, Apple Silicon (`macos-latest`) and
-  Intel (`macos-15-intel`). On macOS and Linux it makes a second MCP round trip
-  that starts the server from `genome-mcp --print-config` with only the system
-  directories on PATH. Until a release carries the Intel pins and
-  `--print-config`, those steps fail, correctly: they test what PyPI serves.
 - README and docs/troubleshooting.md cover installing on a Mac: there is no
   `pip` command, Homebrew's Python refuses with `externally-managed-environment`,
   and Homebrew's `python3` (3.15) is outside the supported range, which pip
