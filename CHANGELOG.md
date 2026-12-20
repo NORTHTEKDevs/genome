@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- The install canary also runs on macOS, Apple Silicon (`macos-latest`) and
+  Intel (`macos-15-intel`). On macOS and Linux it makes a second MCP round trip
+  that starts the server from `genome-mcp --print-config` with only the system
+  directories on PATH.
+
 ## [1.3.3] - 2026-12-19
 
 ### Added
