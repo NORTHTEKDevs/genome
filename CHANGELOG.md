@@ -7,12 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **Knowledge-time queries** (`facts_known_at`): ask what the store showed at a
+  recorded wall-clock instant or journal sequence, distinct from
+  `facts_valid_at`, which answers what was true at a domain time using
+  everything known now. Journal lines now carry `ts` as well as `seq`.
+- **Immutable decision records** (`record_decision`, `get_decision`,
+  `explain_decision`, `retry_decision`): a decision snapshots the facts and
+  beliefs it relied on. Later facts do not rewrite that snapshot; a revised
+  explanation can still be produced from current facts. Retry authority is a
+  separate grant and is not inferred from any agent's belief.
+
+### Fixed
+
+- **Late facts split closed intervals.** Recording a fact whose `valid_from`
+  lands inside an already closed window now shortens the earlier fact instead
+  of leaving two contradictory values valid for the same believer. Different
+  believers still keep their own timelines.
+- **`explain_belief` reports `believed_by`**, so an audit trail names which
+  agent held each value.
+
 ### Changed
 
 - The install canary also runs on macOS, Apple Silicon (`macos-latest`) and
   Intel (`macos-15-intel`). On macOS and Linux it makes a second MCP round trip
   that starts the server from `genome-mcp --print-config` with only the system
   directories on PATH.
+- Fact records now store `recorded_at` and `interval_history` so knowledge-time
+  reconstruction works without a journal. Existing facts and journals without
+  those fields remain readable.
 
 ## [1.3.3] - 2026-12-19
 

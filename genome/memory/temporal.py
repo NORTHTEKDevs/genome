@@ -7,8 +7,10 @@ value) and support:
 - `record_fact`: assert a new fact about an entity as of a time
 - `invalidate_fact`: mark a fact as no longer true (sets valid_until)
 - `entity_timeline`: return all facts about an entity, newest first
-- `facts_valid_at`: return facts that were true at a specific timestamp
-- `current_facts`: return facts that are true right now (valid_until is None)
+- `facts_valid_at`: return facts that were true at a specific DOMAIN timestamp
+- `current_facts`: return facts that are true right now
+- `facts_known_at`: return the timeline as the store knew it at a recorded
+  transaction time or journal sequence, distinct from domain-time validity
 
 This is the Zep-parity feature. Built on top of the existing entity
 infrastructure (entities are memories with `operator="entity"`), with facts
@@ -54,6 +56,7 @@ class EntityFact:
     confidence: float               # [0, 1]
     metadata: dict[str, Any]
     believed_by: str | None = None  # attribution in a shared multi-agent store
+    recorded_at: float | None = None  # transaction time the fact was written
 
     @property
     def is_current(self) -> bool:
@@ -62,6 +65,7 @@ class EntityFact:
     @classmethod
     def from_record(cls, r: MemoryRecord) -> EntityFact:
         m = r.metadata
+        recorded = m.get("recorded_at")
         return cls(
             id=r.id,
             entity_id=m["entity_id"],
@@ -72,9 +76,11 @@ class EntityFact:
             source_memory_id=m.get("source_memory_id"),
             confidence=m.get("confidence", 1.0),
             believed_by=m.get("believed_by"),
+            recorded_at=float(recorded) if recorded is not None else r.created_at,
             metadata={k: v for k, v in m.items() if k not in {
                 "entity_id", "fact_type", "value", "valid_from", "valid_until",
                 "source_memory_id", "confidence", "believed_by",
+                "recorded_at", "interval_history",
             }},
         )
 
@@ -123,6 +129,94 @@ def _fact_records_for_entity(
     return facts
 
 
+def _until_or_inf(valid_until: float | None) -> float:
+    return math.inf if valid_until is None else float(valid_until)
+
+
+def _intervals_overlap(
+    a_from: float,
+    a_until: float | None,
+    b_from: float,
+    b_until: float | None,
+) -> bool:
+    """Half-open [from, until) overlap. Touching endpoints do not overlap."""
+    return a_from < _until_or_inf(b_until) and b_from < _until_or_inf(a_until)
+
+
+def _same_slot(record: MemoryRecord, fact_type: str, believed_by: str | None) -> bool:
+    return (
+        record.metadata.get("fact_type") == fact_type
+        and record.metadata.get("believed_by") == believed_by
+    )
+
+
+def _revise_fact_until(
+    memory: Any,
+    record: MemoryRecord,
+    new_until: float | None,
+    *,
+    at: float,
+) -> None:
+    """Set valid_until and append a transaction-time interval snapshot.
+
+    Existing stores that predate interval_history keep their current window;
+    the first revision writes the pre-change window into history so later
+    knowledge-time queries can reconstruct what the store showed then.
+    """
+    new_meta = dict(record.metadata)
+    history = list(new_meta.get("interval_history") or [])
+    if not history:
+        history.append({
+            "at": float(new_meta.get("recorded_at", record.created_at)),
+            "valid_until": new_meta.get("valid_until"),
+        })
+    history.append({"at": at, "valid_until": new_until})
+    new_meta["valid_until"] = new_until
+    new_meta["interval_history"] = history
+    if "recorded_at" not in new_meta:
+        new_meta["recorded_at"] = record.created_at
+    memory.store.update(record.id, metadata=new_meta, embedding=None)
+
+
+def _fact_as_known_at(record: MemoryRecord, known_at: float) -> EntityFact | None:
+    """Reconstruct a fact as it stood at transaction time ``known_at``.
+
+    Facts recorded after ``known_at`` are omitted. Interval revisions after
+    ``known_at`` are rolled back via interval_history. Legacy facts without
+    history keep their current window (the pre-upgrade limitation).
+    """
+    recorded = record.metadata.get("recorded_at", record.created_at)
+    if float(recorded) > known_at:
+        return None
+    history = record.metadata.get("interval_history")
+    valid_until = record.metadata.get("valid_until")
+    if history:
+        applicable = [entry for entry in history if float(entry["at"]) <= known_at]
+        if not applicable:
+            return None
+        valid_until = applicable[-1].get("valid_until")
+    fact = EntityFact.from_record(record)
+    fact.valid_until = valid_until
+    return fact
+
+
+def _journal_of(memory: Any) -> Any | None:
+    store = getattr(memory, "store", None)
+    return getattr(store, "journal", None)
+
+
+def current_journal_seq(memory: Any) -> int | None:
+    """Last journal sequence number, or None when journaling is off."""
+    journal = _journal_of(memory)
+    if journal is None:
+        return None
+    from genome.journal import _last_seq_in_file
+
+    if not journal.path.is_file():
+        return 0
+    return _last_seq_in_file(journal.path)
+
+
 def record_fact(
     memory: Any,
     entity_id: str,
@@ -139,15 +233,19 @@ def record_fact(
 ) -> EntityFact:
     """Record a new fact about an entity as of `valid_from` (default: now).
 
-    If `invalidate_previous=True` (default) and there's an existing current
-    fact of the same `fact_type` for this entity, its `valid_until` is set to
-    `valid_from` (so the timeline closes the old fact cleanly before opening
-    the new one).
+    If `invalidate_previous=True` (default), the new fact occupies
+    `[valid_from, next_successor)` on this believer's timeline for `fact_type`.
+    Any same-believer fact that overlaps that window is split or closed so the
+    slot never holds two contradictory values at the same domain time. A late
+    fact that lands inside an already closed interval therefore shortens the
+    earlier fact instead of sitting on top of it. The window ends at the next
+    same-slot fact that starts later, so a backdated insert does not erase a
+    successor that was already recorded.
 
     `believed_by` attributes the fact to a believer (an agent id) in a shared
-    store. Invalidation is believer-aware: a new fact only closes the previous
-    current fact of the SAME believer (None matches None), so two agents that
-    disagree hold their beliefs side by side instead of clobbering each other.
+    store. Invalidation is believer-aware: a new fact only closes facts of the
+    SAME believer (None matches None), so two agents that disagree hold their
+    beliefs side by side instead of clobbering each other.
     Use `belief_conflicts` to surface the disagreements.
     """
     # Reject non-finite numbers at the boundary. A NaN confidence or valid_from is
@@ -221,44 +319,47 @@ def record_fact(
     fact_lock = getattr(memory, "_fact_mutation_lock", None)
     if fact_lock is not None:
         fact_lock.acquire()
-    # If this fact is backdated ahead of an existing OPEN fact of the same
-    # type (a future-dated fact valid_from > now), we must NOT leave two
-    # open facts. Instead of closing the future fact, cap THIS fact's own
-    # valid_until at the earliest such future valid_from, so the timeline
-    # stays single-current: this fact covers [now, future_from), the future
-    # fact remains open from future_from onward.
+    # A late or backdated fact is capped at the next same-slot successor so
+    # the timeline stays non-overlapping for that believer: this fact covers
+    # [now, successor_from), and later facts keep their own windows.
     incoming_trust = _fact_trust(memory, source_memory_id)
     new_valid_until: float | None = None
+    recorded_at = time.time()
     try:
-        # Close the existing current fact of the same type if requested
+        # Fit the new fact into this believer's timeline, including closed
+        # intervals. A late fact at T splits whatever same-slot fact covered T
+        # and lasts until the next already-recorded successor.
         if invalidate_previous:
-            for prior in _fact_records_for_entity(memory, entity_id):
-                if (
-                    prior.metadata.get("fact_type") != fact_type
-                    or prior.metadata.get("valid_until") is not None
-                    # Believer-aware: never close another believer's fact.
-                    or prior.metadata.get("believed_by") != believed_by
+            slot = [
+                prior for prior in _fact_records_for_entity(memory, entity_id)
+                if _same_slot(prior, fact_type, believed_by)
+            ]
+            closable = [
+                prior for prior in slot
+                if not _refuse_close(memory, incoming_trust, prior)
+            ]
+            successors = [
+                float(prior.metadata.get("valid_from", 0))
+                for prior in closable
+                if float(prior.metadata.get("valid_from", 0)) > now
+            ]
+            if successors:
+                new_valid_until = min(successors)
+            for prior in closable:
+                prior_from = float(prior.metadata.get("valid_from", 0))
+                prior_until = prior.metadata.get("valid_until")
+                if not _intervals_overlap(
+                    prior_from, prior_until, now, new_valid_until
                 ):
                     continue
-                # Origin-bound authority: a lower-trust fact must not close a
-                # higher-trust one. This is the temporal-layer counterpart of the
-                # firewall's guarantee that web content cannot overwrite what the
-                # user said - the two facts coexist as current instead.
-                if _refuse_close(memory, incoming_trust, prior):
-                    continue
-                prior_from = prior.metadata.get("valid_from", 0)
-                if prior_from <= now:
-                    # Prior started at/before us: close it as we open.
-                    new_meta = dict(prior.metadata)
-                    new_meta["valid_until"] = now
-                    memory.store.update(
-                        prior.id, metadata=new_meta, embedding=None,
-                    )
+                if prior_from < now:
+                    # Prior started before us: close it as we open.
+                    _revise_fact_until(memory, prior, now, at=recorded_at)
                 else:
-                    # Prior is a future-dated open fact: cap OUR window so we
-                    # don't overlap it as a second current fact.
-                    if new_valid_until is None or prior_from < new_valid_until:
-                        new_valid_until = prior_from
+                    # Same start (or a start inside our window, which the
+                    # successor cap prevents): retire the prior as an empty
+                    # interval so this fact owns [now, next).
+                    _revise_fact_until(memory, prior, prior_from, at=recorded_at)
 
         fact_meta: dict[str, Any] = {
             "entity_id": entity_id,
@@ -268,6 +369,10 @@ def record_fact(
             "valid_until": new_valid_until,
             "source_memory_id": source_memory_id,
             "confidence": confidence,
+            "recorded_at": recorded_at,
+            "interval_history": [
+                {"at": recorded_at, "valid_until": new_valid_until},
+            ],
         }
         if believed_by is not None:
             fact_meta["believed_by"] = believed_by
@@ -310,9 +415,8 @@ def invalidate_fact(
     if fact_lock is not None:
         fact_lock.acquire()
     try:
-        new_meta = dict(rec.metadata)
-        new_meta["valid_until"] = at if at is not None else time.time()
-        memory.store.update(fact_id, metadata=new_meta, embedding=None)
+        close_at = at if at is not None else time.time()
+        _revise_fact_until(memory, rec, close_at, at=time.time())
     finally:
         if fact_lock is not None:
             fact_lock.release()
@@ -393,6 +497,140 @@ def facts_valid_at(
     ]
 
 
+def _timeline_from_records(
+    records: list[MemoryRecord],
+    *,
+    known_at: float | None = None,
+) -> list[EntityFact]:
+    facts: list[EntityFact] = []
+    for record in records:
+        if known_at is None:
+            facts.append(EntityFact.from_record(record))
+            continue
+        reconstructed = _fact_as_known_at(record, known_at)
+        if reconstructed is not None:
+            facts.append(reconstructed)
+    facts.sort(key=lambda f: f.valid_from, reverse=True)
+    return facts
+
+
+def _replay_known_store(memory: Any, until_seq: int) -> Any:
+    journal = _journal_of(memory)
+    if journal is None:
+        raise ValueError(
+            "known_at_seq requires Memory(journal=...); without a journal the "
+            "store has no sequence to replay"
+        )
+    from genome.journal import replay_journal
+    from genome.memory.facade import Memory
+
+    if not journal.path.is_file():
+        return Memory(embedding_provider=memory.embed)
+    return replay_journal(
+        journal.path,
+        embedding_provider=memory.embed,
+        until_seq=until_seq,
+    )
+
+
+def _seq_at_or_before(memory: Any, known_at: float) -> int | None:
+    """Map a wall-clock instant to a journal seq when every line carries ts.
+
+    Returns None when the journal is missing or predates timestamps, so the
+    caller can fall back to in-store interval history.
+    """
+    journal = _journal_of(memory)
+    if journal is None or not journal.path.is_file():
+        return None
+    from genome.journal import Journal
+
+    ops = Journal.read(journal.path)
+    if not ops or any("ts" not in op for op in ops):
+        return None
+    seq = 0
+    for op in ops:
+        if float(op["ts"]) <= known_at:
+            seq = int(op["seq"])
+        else:
+            break
+    return seq
+
+
+def facts_known_at(
+    memory: Any,
+    entity_id: str,
+    *,
+    known_at: float | None = None,
+    known_at_seq: int | None = None,
+    valid_at: float | None = None,
+    user_id: str | None = None,
+    agent_id: str | None = None,
+) -> list[EntityFact]:
+    """Return facts as the store knew them at a recorded point.
+
+    This is transaction-time / knowledge-time, not domain time:
+
+    - ``facts_valid_at(entity, T)`` answers "what was true in the world at T?"
+      using everything the store knows *now*, including facts that arrived late.
+    - ``facts_known_at(..., known_at=K)`` answers "what did the store show at
+      wall-clock K?", so a later correction does not rewrite that earlier view.
+    - ``known_at_seq=N`` pins the view to journal sequence N.
+
+    Pass exactly one of ``known_at`` or ``known_at_seq``. Optional ``valid_at``
+    then filters the reconstructed timeline to facts valid at that domain time.
+
+    When a journal is present and every line has a timestamp, ``known_at`` is
+    resolved by replaying through the last seq at or before that instant.
+    Otherwise reconstruction uses each fact's ``recorded_at`` and
+    ``interval_history``. Legacy facts written before those fields existed
+    remain readable; without history their current window is used.
+    """
+    if (known_at is None) == (known_at_seq is None):
+        raise ValueError("pass exactly one of known_at or known_at_seq")
+    if known_at is not None and not math.isfinite(float(known_at)):
+        raise ValueError(f"known_at must be a finite epoch, got {known_at!r}")
+    if known_at_seq is not None and int(known_at_seq) < 0:
+        raise ValueError(f"known_at_seq must be >= 0, got {known_at_seq!r}")
+
+    replay_seq = known_at_seq
+    if known_at is not None:
+        mapped = _seq_at_or_before(memory, float(known_at))
+        if mapped is not None:
+            replay_seq = mapped
+
+    if replay_seq is not None:
+        replayed = _replay_known_store(memory, int(replay_seq))
+        try:
+            if valid_at is None:
+                return entity_timeline(
+                    replayed, entity_id, user_id=user_id, agent_id=agent_id
+                )
+            return facts_valid_at(
+                replayed, entity_id, valid_at, user_id=user_id, agent_id=agent_id
+            )
+        finally:
+            replayed.close()
+
+    ent = memory.store.get(entity_id)
+    if ent is None:
+        return []
+    if user_id is not None and ent.user_id != user_id:
+        return []
+    if agent_id is not None and ent.agent_id != agent_id:
+        return []
+    timeline = _timeline_from_records(
+        _fact_records_for_entity(memory, entity_id),
+        known_at=float(known_at),
+    )
+    if valid_at is None:
+        return timeline
+    return [
+        f for f in timeline
+        if f.valid_from <= valid_at
+        and (f.valid_until is None or f.valid_until > valid_at)
+    ]
+
+
 def merge_entity_facts(
     memory: Any,
     from_entity_id: str,
@@ -445,6 +683,8 @@ __all__ = [
     "entity_timeline",
     "current_facts",
     "facts_valid_at",
+    "facts_known_at",
+    "current_journal_seq",
     "merge_entity_facts",
 ]
 

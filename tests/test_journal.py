@@ -16,6 +16,7 @@ import pytest
 
 from genome import Memory
 from genome.journal import replay_journal, snapshot_hash, verify_journal
+from tests.memory._fake_embed import FakeEmbeddingProvider
 
 
 @pytest.fixture
@@ -180,3 +181,40 @@ def test_journal_lines_are_sequenced_and_compact(journaled):
     assert all("embedding" not in op for op in ops), (
         "embeddings are re-derived on replay, never journaled"
     )
+    assert all("ts" in op for op in ops), "each journal line records its append time"
+
+
+def test_legacy_journal_without_timestamps_still_replays(tmp_path):
+    """Journals written before ts existed must remain readable and replayable."""
+    from genome.journal import GENESIS_LINE_HASH, Journal, _dumps, _line_hash
+
+    path = tmp_path / "legacy.journal"
+    embed = FakeEmbeddingProvider(dim=16)
+    m = Memory(storage=":memory:", embedding_provider=embed, journal=path)
+    m.add("legacy line", user_id="u1")
+    m.close()
+
+    rewritten = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        op = json.loads(line)
+        op.pop("ts", None)
+        op.pop("line_hash", None)
+        rewritten.append(op)
+
+    path.write_text("", encoding="utf-8")
+    prev_hash = GENESIS_LINE_HASH
+    for op in rewritten:
+        record = dict(op)
+        record["line_hash"] = _line_hash(record, prev_hash, None)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(_dumps(record) + "\n")
+        prev_hash = record["line_hash"]
+
+    ops = Journal.read(path)
+    assert all("ts" not in op for op in ops)
+    replayed = replay_journal(path, embedding_provider=embed)
+    try:
+        assert replayed.count() == 1
+        assert replayed.list_all()[0].content == "legacy line"
+    finally:
+        replayed.close()

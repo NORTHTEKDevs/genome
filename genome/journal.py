@@ -7,6 +7,9 @@ provably. That unlocks:
 - **Reproduce**: ``replay_journal(path)`` rebuilds the store; ``verify_journal``
   proves the live store matches its own history.
 - **Roll back**: ``replay_journal(path, until_seq=N)`` is the store as it was.
+  Each line carries ``seq`` and, for journals written after timestamps were
+  added, ``ts`` (wall-clock of the append). ``facts_known_at`` uses those to
+  answer what the store showed at a recorded point, distinct from domain time.
 - **Branch**: replay a prefix into a different storage target and diverge -
   memory for a what-if run that never contaminates the real store.
 
@@ -236,6 +239,10 @@ class Journal:
             seq = int(previous["seq"]) + 1 if previous else 1
             prev_hash = (previous or {}).get("line_hash") or GENESIS_LINE_HASH
             record = {"seq": seq, **op}
+            # Wall-clock of the append, distinct from domain-time valid_from on
+            # facts. Knowledge-time queries map an instant onto a sequence via
+            # this field. Older journals without ts remain readable.
+            record.setdefault("ts", time.time())
             record["line_hash"] = _line_hash(record, prev_hash, self._key)
             with open(self.path, "a", encoding="utf-8") as handle:
                 handle.write(_dumps(record) + "\n")

@@ -1554,6 +1554,81 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
             self, entity_id, timestamp, user_id=user_id, agent_id=agent_id
         )
 
+    def facts_known_at(
+        self,
+        entity_id: str,
+        *,
+        known_at: float | None = None,
+        known_at_seq: int | None = None,
+        valid_at: float | None = None,
+        user_id: str | None = None,
+        agent_id: str | None = None,
+    ):
+        """Return facts as the store knew them at a recorded time or journal seq.
+
+        Distinct from `facts_valid_at`, which answers domain-time questions using
+        everything the store knows now, including late-arriving facts.
+        """
+        from genome.memory.temporal import facts_known_at as _fka
+        return _fka(
+            self, entity_id,
+            known_at=known_at, known_at_seq=known_at_seq, valid_at=valid_at,
+            user_id=user_id, agent_id=agent_id,
+        )
+
+    def record_decision(
+        self,
+        outcome: str,
+        *,
+        entity_id: str | None = None,
+        valid_at: float | None = None,
+        decided_by: str | None = None,
+        retry_authority: str | None = None,
+        rationale: str | None = None,
+        user_id: str | None = None,
+        agent_id: str | None = None,
+        fact_ids: list[str] | None = None,
+    ):
+        """Persist an immutable decision and the facts it relied on."""
+        from genome.memory.decisions import record_decision as _rd
+        return _rd(
+            self, outcome,
+            entity_id=entity_id, valid_at=valid_at, decided_by=decided_by,
+            retry_authority=retry_authority, rationale=rationale,
+            user_id=user_id, agent_id=agent_id, fact_ids=fact_ids,
+        )
+
+    def get_decision(
+        self, decision_id: str, *,
+        user_id: str | None = None, agent_id: str | None = None,
+    ):
+        """Load an immutable decision record."""
+        from genome.memory.decisions import get_decision as _gd
+        return _gd(self, decision_id, user_id=user_id, agent_id=agent_id)
+
+    def explain_decision(
+        self, decision_id: str, *, revised: bool = False,
+        user_id: str | None = None, agent_id: str | None = None,
+    ):
+        """Explain a decision from its frozen snapshot, or from current facts."""
+        from genome.memory.decisions import explain_decision as _ed
+        return _ed(
+            self, decision_id, revised=revised,
+            user_id=user_id, agent_id=agent_id,
+        )
+
+    def retry_decision(
+        self, decision_id: str, outcome: str, *, actor: str,
+        rationale: str | None = None, valid_at: float | None = None,
+        user_id: str | None = None, agent_id: str | None = None,
+    ):
+        """Record a new decision; original stays intact. Requires retry authority."""
+        from genome.memory.decisions import retry_decision as _rtd
+        return _rtd(
+            self, decision_id, outcome, actor=actor, rationale=rationale,
+            valid_at=valid_at, user_id=user_id, agent_id=agent_id,
+        )
+
     def merge_entity_facts(self, from_entity_id: str, to_entity_id: str) -> int:
         """Move all facts from one entity to another (dedup). Same-scope only."""
         from genome.memory.temporal import merge_entity_facts as _merge
