@@ -256,7 +256,15 @@ LLM-ingest memory system cannot do in principle:
 - **Multi-agent belief attribution** (`record_fact(..., believed_by="agent-a")`):
   agents sharing a store keep their own belief timelines - agent B disagreeing does
   not clobber agent A's fact - and `belief_conflicts()` surfaces disagreements for
-  deliberate resolution instead of silently picking a winner.
+  deliberate resolution instead of silently picking a winner. `explain_belief()`
+  names the believer on each value.
+
+- **Knowledge time vs domain time.** `facts_valid_at(entity, T)` answers what was
+  true at domain time T using everything known now, including late corrections.
+  `facts_known_at(entity, known_at=K)` (or `known_at_seq=N`) answers what the
+  store showed at recorded instant K, so a later fact does not rewrite an earlier
+  decision's evidence. `record_decision()` stores that evidence immutably;
+  `retry_decision()` requires a separate retry-authority grant.
 
 - **A neutral benchmark harness** (`benchmarks/neutral/`): run GENOME, Mem0, and a
   full-context baseline through the same responder, judge, and embedder, with a
@@ -473,6 +481,8 @@ answer_belief_context(mem, "Where does Jordan live now?", user_id="u")          
 answer_belief_context(mem, "Where did Jordan live in early 2024?", user_id="u")   # -> Seattle
 answer_belief_context(mem, "List every city Jordan has lived in.", user_id="u")   # -> Seattle; Austin
 ```
+
+`facts_valid_at` answers domain time with current knowledge. `facts_known_at` answers what the store showed at a recorded instant or journal sequence, which is the view a past decision actually used.
 
 On the TempBelief benchmark it answers as-of queries at **0.870** vs Mem0's 0.676, with the
 knowledge graph audited at 0.97 precision / 0.96 recall. **Caveat:** TempBelief is synthetic

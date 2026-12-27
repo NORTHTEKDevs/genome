@@ -133,6 +133,20 @@ Relation constants: `SUPERSEDES`, `CONTRADICTS`, `DERIVED_FROM`, `RELATES_TO`, `
 |---|---|
 | `consolidate(*, user_id, agent_id, max_memories, half_life_days, synthesize_before_prune, synthesis_operator) -> ConsolidationResult` | LRU + fitness prune |
 
+### Temporal facts, knowledge time, and decisions
+
+| Method | Description |
+|---|---|
+| `record_fact(entity_id, fact_type, value, *, valid_from, believed_by, ...)` | Record a domain-time fact. A late fact splits any overlapping closed interval for the same believer. |
+| `facts_valid_at(entity_id, timestamp, ...)` | Facts true at a **domain** time, using everything the store knows now. |
+| `facts_known_at(entity_id, *, known_at, known_at_seq, valid_at, ...)` | Facts as the store **knew** them at a wall-clock instant or journal sequence. Pass exactly one of `known_at` or `known_at_seq`. Optional `valid_at` filters that reconstructed view to a domain time. |
+| `record_decision(outcome, *, entity_id, valid_at, decided_by, retry_authority, ...)` | Immutable snapshot of a decision and the facts it relied on. |
+| `get_decision(decision_id, ...)` | Load the original snapshot. Later facts do not change it. |
+| `explain_decision(decision_id, *, revised=False, ...)` | Original evidence, or a revised reading of current facts (`revised=True`) that leaves the record unchanged. |
+| `retry_decision(decision_id, outcome, *, actor, ...)` | New decision linked to the original. Only `retry_authority` may retry. |
+
+`explain_belief` (in `genome.memory.belief`) returns each value's window, source, and `believed_by`.
+
 Returns `ConsolidationResult(user_id, agent_id, kept, pruned, synthesized, before)`.
 
 ### RAPTOR

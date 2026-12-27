@@ -44,6 +44,9 @@ How genome is structured and why.
 | `genome.memory.extraction` | `IdentityExtractor`, `LLMExtractor`, protocol |
 | `genome.memory.graph` | `MemoryEdge`, relation constants |
 | `genome.memory.entities` | GraphRAG-style entity extraction |
+| `genome.memory.temporal` | Domain-time fact windows, late-fact splits, knowledge-time queries |
+| `genome.memory.decisions` | Immutable decision snapshots and retry authority |
+| `genome.memory.belief` | Bi-temporal ingest, as-of answering, `explain_belief` |
 | `genome.memory.raptor` | RAPTOR hierarchical summarization |
 | `genome.memory.cache` | `ResponseCache` LRU for search results |
 | `genome.memory.consolidation` | Fitness-based pruning, synth-before-prune |

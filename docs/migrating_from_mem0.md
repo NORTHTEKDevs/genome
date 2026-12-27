@@ -44,7 +44,9 @@ hits = m.search("what drinks does the user like?", user_id="alice", limit=5)
 - `synthesize(...)` — recombine memories' embeddings into a new hybrid memory.
 - `link(...)` / `related(...)` — typed graph relations (`SUPERSEDES`, `CONTRADICTS`, ...).
 - `build_raptor_tree(...)` / `search_at_level(...)` — hierarchical summaries.
-- Bi-temporal belief state — point-in-time (`as-of`) answering + `explain_belief` audit.
+- Bi-temporal belief state — point-in-time (`as-of`) answering + `explain_belief` audit, including which agent held each belief.
+- Knowledge-time queries (`facts_known_at`) reconstruct what the store showed when a decision was made, distinct from domain-time `facts_valid_at`.
+- Immutable `record_decision` snapshots; retry authority is separate from any agent's belief.
 - `AsyncMemory` — the same API, `await`-able.
 
 ## What GENOME does NOT do (yet)

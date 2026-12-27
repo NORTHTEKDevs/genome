@@ -334,6 +334,7 @@ class BeliefRecord:
     source_memory_id: str | None
     source_text: str | None
     confidence: float
+    believed_by: str | None = None
 
 
 def explain_belief(
@@ -341,9 +342,10 @@ def explain_belief(
     user_id: str | None = None, agent_id: str | None = None,
 ) -> list[BeliefRecord]:
     """Audit surface: the full, provenance-linked history of what was believed about
-    an entity -- every value, the exact domain-time window it was valid, and the
-    source turn that asserted it. Deterministic (no LLM); this is what an auditor asks
-    for -- "what did the system believe about X, when, and on what basis?".
+    an entity -- every value, the exact domain-time window it was valid, which
+    agent held the belief (`believed_by`), and the source turn that asserted it.
+    Deterministic (no LLM); this is what an auditor asks for -- "what did the
+    system believe about X, when, who held it, and on what basis?".
 
     Unlike an overwrite-based store, nothing is destroyed on update: superseded values
     remain in the timeline with their closed validity windows, so a point-in-time
@@ -368,5 +370,6 @@ def explain_belief(
         out.append(BeliefRecord(
             attribute=f.fact_type, value=f.value, valid_from=f.valid_from,
             valid_until=f.valid_until, source_memory_id=f.source_memory_id,
-            source_text=src_text, confidence=f.confidence))
+            source_text=src_text, confidence=f.confidence,
+            believed_by=f.believed_by))
     return out
