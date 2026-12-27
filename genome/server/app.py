@@ -51,6 +51,7 @@ except ImportError:  # pragma: no cover - create_app raises a friendly error fir
     Request = Any  # type: ignore[assignment,misc]
 
 import genome
+from genome.memory.decisions import DecisionProtectedError
 from genome.memory.facade import Memory
 from genome.observability import get_error_capture, get_metrics
 from genome.server.models import (
@@ -352,6 +353,13 @@ def create_app(memory: Memory | None = None):
         )
         return JSONResponse(status_code=500, content={"detail": "internal error"})
 
+    @app.exception_handler(DecisionProtectedError)
+    async def _refuse_decision_change(request, exc):  # type: ignore[no-untyped-def]
+        """PATCH/DELETE on a decision record is a client error, not a fault."""
+        return JSONResponse(
+            status_code=409, content={"detail": "decision records are immutable"}
+        )
+
     def require_api_key(
         request: Request, x_api_key: str | None = Header(default=None)
     ) -> None:
@@ -648,7 +656,8 @@ def create_app(memory: Memory | None = None):
         confirm: bool = Query(default=False),
     ):
         """Reset a scope. If both user_id and agent_id are omitted, requires
-        `confirm=true` as a guardrail against accidental global wipe. When
+        `confirm=true` as a guardrail against accidental global wipe. Decision
+        records are kept (see `Memory.reset`). When
         GENOME_REQUIRE_SCOPE is set, the global (all-tenant) reset is disabled
         entirely -- a scope is mandatory.
         """

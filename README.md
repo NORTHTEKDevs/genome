@@ -266,6 +266,16 @@ LLM-ingest memory system cannot do in principle:
   decision's evidence. `record_decision()` stores that evidence immutably;
   `retry_decision()` requires a separate retry-authority grant.
 
+- **Decisions you can audit.** Consolidation, `forget`, `update`, `delete` and
+  `reset` leave decision records alone, and `decision_audit()` reports the original
+  evidence, what has changed since, each agent's account, and every retry. Pass a
+  key to sign them; without one, a deliberate rewrite of the database file is not
+  detectable. `reset(include_decisions=True)` erases them with everything else.
+
+  ```python
+  m = Memory(storage="mem.db", decision_key=os.environb[b"GENOME_DECISION_KEY"])
+  ```
+
 - **A neutral benchmark harness** (`benchmarks/neutral/`): run GENOME, Mem0, and a
   full-context baseline through the same responder, judge, and embedder, with a
   pairwise McNemar matrix and a full-disclosure block. GENOME is one row in the
@@ -377,7 +387,8 @@ Settings > Developer > Edit Config) and restart the app.
 
 Tools the agent gets: **`remember`** (store a fact/preference, local + 0 LLM), **`recall`**
 (semantic search), **`forget`** (delete the memory matching a query), **`reset_memories`**
-(clear a user's memories). Memories persist in `~/.genome/memories.db` (override with the
+(clear a user's memories). `forget` and `reset_memories` leave decision records in place.
+Memories persist in `~/.genome/memories.db` (override with the
 `GENOME_MCP_DB` env var). Run standalone with `genome-mcp` or `python -m genome.mcp.server`.
 
 ## Run it as an HTTP API
@@ -483,6 +494,10 @@ answer_belief_context(mem, "List every city Jordan has lived in.", user_id="u") 
 ```
 
 `facts_valid_at` answers domain time with current knowledge. `facts_known_at` answers what the store showed at a recorded instant or journal sequence, which is the view a past decision actually used.
+
+Upgrading a store that recorded late facts with 1.3.3 or earlier? Run `genome-repair memories.db`
+to see any overlapping fact windows, then add `--apply` to fix them
+([details](./docs/api_reference.md#repairing-old-timelines)).
 
 On the TempBelief benchmark it answers as-of queries at **0.870** vs Mem0's 0.676, with the
 knowledge graph audited at 0.97 precision / 0.96 recall. **Caveat:** TempBelief is synthetic

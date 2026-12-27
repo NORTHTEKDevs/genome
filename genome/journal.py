@@ -509,12 +509,17 @@ def replay_journal(
     storage: str | Path = ":memory:",
     embedding_provider: Any = None,
     until_seq: int | None = None,
+    decision_key: bytes | None = None,
 ) -> Any:
     """Rebuild a Memory from its journal. ``until_seq`` replays a prefix
-    (rollback / branch point); pass a different ``storage`` to branch."""
+    (rollback / branch point); pass a different ``storage`` to branch.
+    ``decision_key`` is the key decision records were signed with (the journal's
+    own key unless a separate one was used); the result cannot read them without."""
     from genome import Memory
 
-    memory = Memory(storage=storage, embedding_provider=embedding_provider)
+    memory = Memory(
+        storage=storage, embedding_provider=embedding_provider, decision_key=decision_key
+    )
     for op in Journal.read(path):
         if until_seq is not None and op["seq"] > until_seq:
             break

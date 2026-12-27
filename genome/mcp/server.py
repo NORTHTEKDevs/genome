@@ -33,6 +33,7 @@ except ImportError:  # mcp 1.x
     _MCP2 = False
 
 from genome import Memory, __version__
+from genome.memory.decisions import PROTECTED_DECISION_OPERATORS
 
 
 def _new_server(version: str) -> MCPServer:
@@ -125,6 +126,9 @@ def forget(query: str, user_id: str = "default", min_score: float = 0.5) -> str:
     sharpened. Without the floor, any query against a non-empty memory deletes
     its nearest neighbour, however unrelated.
 
+    Decision records are protected. When one is the best match, nothing is
+    deleted; the next-best memory is not deleted in its place.
+
     Args:
         query: Describes the memory to remove.
         user_id: Namespace to delete from (default "default").
@@ -145,6 +149,12 @@ def forget(query: str, user_id: str = "default", min_score: float = 0.5) -> str:
             "Sharpen the query so it names that memory, or if this is the one "
             "meant, call forget again with a lower min_score."
         )
+    if top.record.operator in PROTECTED_DECISION_OPERATORS:
+        return (
+            f"Not forgetting: the closest memory to '{query}' is a protected "
+            f"decision record ({top.id}), and nothing else was deleted. If another "
+            "memory was meant, sharpen the query so it names that one."
+        )
     ok = memory().delete(top.id, user_id=user_id)
     return f"Forgot: {top.content}" if ok else f"Could not delete the matched memory ({top.id})."
 
@@ -153,12 +163,17 @@ def forget(query: str, user_id: str = "default", min_score: float = 0.5) -> str:
 def reset_memories(user_id: str = "default") -> str:
     """Delete ALL memories for a user. Destructive and irreversible.
 
+    Decision records are kept, and the reply says how many. Removing those takes
+    the Python API: Memory.reset(user_id=..., include_decisions=True).
+
     Args:
         user_id: Namespace to clear (default "default"). This never clears other
             users' namespaces.
     """
     n = memory().reset(user_id=user_id)
-    return f"Cleared {n} memories for user '{user_id}'."
+    kept = memory().count(user_id=user_id)
+    note = f" Kept {kept} protected decision records." if kept else ""
+    return f"Cleared {n} memories for user '{user_id}'.{note}"
 
 
 def _uv_cache_env() -> str | None:

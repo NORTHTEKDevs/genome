@@ -145,6 +145,7 @@ class AsyncMemory:
         extractor: FactExtractor | None = None,
         trust_policy: Any = None,
         journal: Any = None,
+        decision_key: bytes | None = None,
     ) -> None:
         # Resolve extractor
         resolved_extractor: FactExtractor
@@ -168,6 +169,7 @@ class AsyncMemory:
             extractor=resolved_extractor,
             trust_policy=trust_policy,
             journal=journal,
+            decision_key=decision_key,
         )
 
     # ---------- core ops (async) ----------
@@ -342,10 +344,17 @@ class AsyncMemory:
         )
 
     async def reset(
-        self, *, user_id: str | None = None, agent_id: str | None = None
+        self,
+        *,
+        user_id: str | None = None,
+        agent_id: str | None = None,
+        include_decisions: bool = False,
     ) -> int:
         return await asyncio.to_thread(
-            self._sync.reset, user_id=user_id, agent_id=agent_id
+            self._sync.reset,
+            user_id=user_id,
+            agent_id=agent_id,
+            include_decisions=include_decisions,
         )
 
     async def consolidate(

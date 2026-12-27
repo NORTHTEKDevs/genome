@@ -102,11 +102,11 @@ Memory(
 | `add(text, *, user_id, agent_id, metadata) -> list[MemoryRecord]` | Extract + store one or more atomic memories |
 | `get(memory_id) -> MemoryRecord \| None` | Fetch by id; touches accessed_at |
 | `update(memory_id, *, content, metadata, re_embed) -> MemoryRecord \| None` | Modify in place (re-embeds if content changes) |
-| `delete(memory_id) -> bool` | Delete + cascade edges. True if deleted |
+| `delete(memory_id) -> bool` | Delete + cascade edges. True if deleted. `update` and `delete` raise `DecisionProtectedError` for decision records |
 | `search(query, *, user_id, agent_id, limit, filter_parents, exclude_ids, use_cache) -> list[SearchResult]` | Cosine search; parents filtered by default |
 | `count(*, user_id, agent_id) -> int` | Count within scope |
 | `list_all(*, user_id, agent_id) -> list[MemoryRecord]` | Dump all in scope |
-| `reset(*, user_id, agent_id) -> int` | Delete all in scope; returns count |
+| `reset(*, user_id, agent_id, include_decisions=False) -> int` | Delete all in scope except decision records; returns count. `include_decisions=True` deletes those too, which a full erasure needs |
 
 ### Synthesis
 
@@ -137,13 +137,53 @@ Relation constants: `SUPERSEDES`, `CONTRADICTS`, `DERIVED_FROM`, `RELATES_TO`, `
 
 | Method | Description |
 |---|---|
-| `record_fact(entity_id, fact_type, value, *, valid_from, believed_by, ...)` | Record a domain-time fact. A late fact splits any overlapping closed interval for the same believer. |
+| `record_fact(entity_id, fact_type, value, *, valid_from, believed_by, ...)` | Record a domain-time fact. A late fact splits any overlapping closed interval for the same believer, and ends where that interval ended if it had been invalidated. With a trust policy, a fact is capped at the next higher-trust fact and refused (`FactTrustError`) if it starts inside one. `invalidate_previous=False` lets values coexist. |
+| `invalidate_fact(fact_id, *, at)` | End a fact at `at` (default now). Only ever shortens it: a no-op at or after its current end, `GenomeError` before its start. `at=fact.valid_from` retires it. |
+| `repair_timelines(*, dry_run=True, user_id, agent_id, entity_id, fact_types, exclude_fact_types)` | Fix overlapping windows saved by 1.3.3 and earlier. Returns a `RepairReport`. See below. |
 | `facts_valid_at(entity_id, timestamp, ...)` | Facts true at a **domain** time, using everything the store knows now. |
 | `facts_known_at(entity_id, *, known_at, known_at_seq, valid_at, ...)` | Facts as the store **knew** them at a wall-clock instant or journal sequence. Pass exactly one of `known_at` or `known_at_seq`. Optional `valid_at` filters that reconstructed view to a domain time. |
-| `record_decision(outcome, *, entity_id, valid_at, decided_by, retry_authority, ...)` | Immutable snapshot of a decision and the facts it relied on. |
-| `get_decision(decision_id, ...)` | Load the original snapshot. Later facts do not change it. |
-| `explain_decision(decision_id, *, revised=False, ...)` | Original evidence, or a revised reading of current facts (`revised=True`) that leaves the record unchanged. |
-| `retry_decision(decision_id, outcome, *, actor, ...)` | New decision linked to the original. Only `retry_authority` may retry. |
+| `record_decision(outcome, *, entity_id, valid_at, decided_by, retry_authority, fact_ids, ...)` | Immutable, signed snapshot of a decision and the facts it relied on. `fact_ids` must be facts in the same tenant and about the same entity. |
+| `get_decision(decision_id, ...)` | Load the original snapshot. Later facts do not change it. Raises `DecisionIntegrityError` if it was altered. |
+| `explain_decision(decision_id, *, revised=False, ...)` | Original evidence, or (`revised=True`) what is now known about the decision's own point in time. The record is unchanged either way. |
+| `retry_decision(decision_id, outcome, *, actor, fact_ids, ...)` | New decision linked to the original. Only `retry_authority` may retry. The only way to revise a decision. |
+| `may_retry_decision(decision_id, *, actor, user_id, agent_id) -> bool` | Whether `actor` holds retry authority. False outside the given scope. |
+| `decision_audit(decision_id, ...) -> dict` | JSON-serializable report: evidence, changes since, each agent's account, revision chain, signature status. |
+| `admin_delete_decision(decision_id, *, reason, deleted_by, ...)` | Delete one decision and leave a signed record of who and why. |
+
+#### Decision signatures
+
+Set `Memory(decision_key=<bytes>)`, or use a keyed journal, whose key is then used.
+Keep the key outside the database.
+
+| `integrity` | Meaning |
+|---|---|
+| `signed` | HMAC-SHA256 verified. Edits by someone without the key are detected. |
+| `digest` | No key was configured when it was recorded. Detects corruption, **not** a deliberate rewrite. |
+| `unsigned` | Recorded before signatures existed. Checked against `snapshot_hash` only. |
+| `unverifiable` | Signed, but this `Memory` has no key. Reading it raises; `decision_audit` reports it. |
+| `invalid` | Altered, or signed with another key. Reading it raises; `decision_audit` reports it. |
+
+The record id names its protection (`dec_hmac_...`, `dec_sha_...`), so removing the
+signature from a signed record is detected too. Deleting a whole record from the
+database file is not; a keyed journal and `verify_journal` cover that. There is no
+key rotation: records verify only with `decision_key` or the journal's key.
+
+#### Repairing old timelines
+
+```bash
+genome-repair memories.db                                  # dry run
+genome-repair memories.db --exclude-fact-type hobby --apply
+```
+
+Back up the file and stop other writers first. Pass `--journal` (and
+`--journal-key-env NAME`) for a journaled store, or its journal will no longer match
+it. Only `valid_until` changes, and only to an earlier time. A fact ends where the
+next one in its slot starts; believers are repaired separately, and a higher-trust
+fact is never changed because of a lower-trust one. A late fact that ran past an
+invalidated window keeps its open end, since the stored data cannot show that it
+should have ended; close it with `invalidate_fact` if so. Facts saved by 1.3.3 and earlier
+with `invalidate_previous=False` look the same as damage, so check the dry run for
+multi-valued attributes and exclude them.
 
 `explain_belief` (in `genome.memory.belief`) returns each value's window, source, and `believed_by`.
 

@@ -463,6 +463,9 @@ def test_every_memory_flag_exposed_on_locomo_config():
         # Bench-irrelevant: the HMAC key for the journal's line chain. Affects
         # tamper-evidence of the write log only; no retrieval path reads it.
         "journal_key",
+        # Bench-irrelevant: signs decision records, which no benchmark writes.
+        # Pinned by tests/test_decision_integrity.py.
+        "decision_key",
     }
 
     sig = inspect.signature(Memory.__init__)
