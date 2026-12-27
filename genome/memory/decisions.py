@@ -6,13 +6,14 @@ explanation, but they never rewrite the original record.
 
 Retry authority is a separate grant. An agent's current belief does not confer
 the right to retry, and two agents may keep disagreeing about the outcome.
-``retry_decision`` is the only way to revise a decision.
+``retry_decision`` is the recommended way to revise a decision;
+``record_decision(revises=...)`` still works and makes the same checks.
 
 Decision records are protected: ``Memory.update``, ``Memory.delete``,
-consolidation, conflict resolution and the MCP ``forget`` tool leave them alone,
-and ``Memory.reset`` keeps them unless asked otherwise. ``admin_delete_decision``
-removes one deliberately and leaves a record of why. Each record is signed; see
-``genome.memory.decision_integrity`` for what that does and does not detect.
+consolidation, conflict resolution and the MCP ``forget`` tool leave them alone.
+``admin_delete_decision`` removes one deliberately and leaves a record of why.
+``Memory.reset`` erases a whole scope, decisions included. Each record is signed;
+see ``genome.memory.decision_integrity`` for what that does and does not detect.
 
 The evidence is copied into the record, so deleting the entity or the cited facts
 later does not affect it.
@@ -261,6 +262,7 @@ def record_decision(
     decided_by: str | None = None,
     retry_authority: str | None = None,
     rationale: str | None = None,
+    revises: str | None = None,
     user_id: str | None = None,
     agent_id: str | None = None,
     fact_ids: list[str] | None = None,
@@ -276,9 +278,20 @@ def record_decision(
     at another time than ``valid_at``, but each must exist, be a fact, belong to
     the decision's tenant and, when ``entity_id`` is given, to that entity.
 
-    This always records a first decision. To revise one, use ``retry_decision``,
-    which checks retry authority.
+    To revise an earlier decision, prefer ``retry_decision``. Passing its id as
+    ``revises`` does the same thing with the same checks, with ``decided_by`` as
+    the actor: RetryAuthorityError is raised unless ``decided_by`` holds the
+    original's retry authority. The revision stays in the original's tenant, on
+    its entity and under its retry authority, so ``entity_id`` and
+    ``retry_authority`` can be omitted and must match the original when given.
     """
+    if revises is not None:
+        return _revise_decision(
+            memory, revises, outcome,
+            actor=decided_by, entity_id=entity_id, retry_authority=retry_authority,
+            rationale=rationale, valid_at=valid_at, fact_ids=fact_ids,
+            user_id=user_id, agent_id=agent_id,
+        )
     return _write_decision(
         memory, outcome,
         entity_id=entity_id, valid_at=valid_at, decided_by=decided_by,
@@ -401,7 +414,7 @@ def get_decision(
     return None if rec is None else _verified_decision(memory, rec)
 
 
-def _holds_retry_authority(decision: DecisionRecord, actor: str) -> bool:
+def _holds_retry_authority(decision: DecisionRecord, actor: str | None) -> bool:
     return decision.retry_authority is not None and decision.retry_authority == actor
 
 
@@ -488,6 +501,33 @@ def retry_decision(
     always pass ``user_id``/``agent_id``: a decision outside that scope is treated
     as nonexistent.
     """
+    return _revise_decision(
+        memory, decision_id, outcome,
+        actor=actor, entity_id=None, retry_authority=None,
+        rationale=rationale, valid_at=valid_at, fact_ids=fact_ids,
+        user_id=user_id, agent_id=agent_id,
+    )
+
+
+def _revise_decision(
+    memory: Any,
+    decision_id: str,
+    outcome: str,
+    *,
+    actor: str | None,
+    entity_id: str | None,
+    retry_authority: str | None,
+    rationale: str | None,
+    valid_at: float | None,
+    fact_ids: list[str] | None,
+    user_id: str | None,
+    agent_id: str | None,
+) -> DecisionRecord:
+    """The one path that writes a revision, so every caller gets the same checks.
+
+    ``entity_id`` and ``retry_authority`` are the caller's expectations. A value
+    that differs from the original is refused rather than silently ignored.
+    """
     original = get_decision(
         memory, decision_id, user_id=user_id, agent_id=agent_id
     )
@@ -498,8 +538,19 @@ def retry_decision(
             f"actor {actor!r} is not authorized to retry decision {decision_id}",
             hint=(
                 "Retry authority is granted on the decision record and is "
-                "independent of any agent's current belief."
+                "independent of any agent's current belief. record_decision"
+                "(revises=...) takes the actor from decided_by."
             ),
+        )
+    if entity_id is not None and entity_id != original.entity_id:
+        raise GenomeError(
+            f"decision {decision_id} is about entity {original.entity_id}, not {entity_id}",
+            hint="A revision stays on the original's entity; omit entity_id.",
+        )
+    if retry_authority is not None and retry_authority != original.retry_authority:
+        raise GenomeError(
+            f"a revision cannot change the retry authority of decision {decision_id}",
+            hint="The original's retry_authority carries over; omit it.",
         )
     return _write_decision(
         memory,

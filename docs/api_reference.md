@@ -106,7 +106,7 @@ Memory(
 | `search(query, *, user_id, agent_id, limit, filter_parents, exclude_ids, use_cache) -> list[SearchResult]` | Cosine search; parents filtered by default |
 | `count(*, user_id, agent_id) -> int` | Count within scope |
 | `list_all(*, user_id, agent_id) -> list[MemoryRecord]` | Dump all in scope |
-| `reset(*, user_id, agent_id, include_decisions=False) -> int` | Delete all in scope except decision records; returns count. `include_decisions=True` deletes those too, which a full erasure needs |
+| `reset(*, user_id, agent_id) -> int` | Delete everything in scope, decision records included; returns count. This is the full erasure call; a journal, if configured, keeps its history |
 
 ### Synthesis
 
@@ -142,13 +142,29 @@ Relation constants: `SUPERSEDES`, `CONTRADICTS`, `DERIVED_FROM`, `RELATES_TO`, `
 | `repair_timelines(*, dry_run=True, user_id, agent_id, entity_id, fact_types, exclude_fact_types)` | Fix overlapping windows saved by 1.3.3 and earlier. Returns a `RepairReport`. See below. |
 | `facts_valid_at(entity_id, timestamp, ...)` | Facts true at a **domain** time, using everything the store knows now. |
 | `facts_known_at(entity_id, *, known_at, known_at_seq, valid_at, ...)` | Facts as the store **knew** them at a wall-clock instant or journal sequence. Pass exactly one of `known_at` or `known_at_seq`. Optional `valid_at` filters that reconstructed view to a domain time. |
-| `record_decision(outcome, *, entity_id, valid_at, decided_by, retry_authority, fact_ids, ...)` | Immutable, signed snapshot of a decision and the facts it relied on. `fact_ids` must be facts in the same tenant and about the same entity. |
+| `record_decision(outcome, *, entity_id, valid_at, decided_by, retry_authority, revises, fact_ids, ...)` | Immutable, signed snapshot of a decision and the facts it relied on. `fact_ids` must be facts in the same tenant and about the same entity. `revises=<id>` works like `retry_decision`, with `decided_by` as the actor: same checks, same errors. |
 | `get_decision(decision_id, ...)` | Load the original snapshot. Later facts do not change it. Raises `DecisionIntegrityError` if it was altered. |
 | `explain_decision(decision_id, *, revised=False, ...)` | Original evidence, or (`revised=True`) what is now known about the decision's own point in time. The record is unchanged either way. |
-| `retry_decision(decision_id, outcome, *, actor, fact_ids, ...)` | New decision linked to the original. Only `retry_authority` may retry. The only way to revise a decision. |
+| `retry_decision(decision_id, outcome, *, actor, fact_ids, ...)` | New decision linked to the original. Only `retry_authority` may retry; anyone else gets `RetryAuthorityError`. The recommended way to revise a decision. |
 | `may_retry_decision(decision_id, *, actor, user_id, agent_id) -> bool` | Whether `actor` holds retry authority. False outside the given scope. |
 | `decision_audit(decision_id, ...) -> dict` | JSON-serializable report: evidence, changes since, each agent's account, revision chain, signature status. |
 | `admin_delete_decision(decision_id, *, reason, deleted_by, ...)` | Delete one decision and leave a signed record of who and why. |
+
+#### Decisions over MCP
+
+| Tool | Arguments (bold = required) |
+|---|---|
+| `record_decision` | **`outcome`**, `about`, `facts`, `rationale`, `decided_by`, `retry_authority`, `user_id` |
+| `retry_decision` | **`decision_id`**, **`outcome`**, **`actor`**, `facts`, `rationale`, `user_id` |
+| `audit_decision` | **`decision_id`**, `user_id` |
+
+`about` names the entity, found or created in the user's scope. `facts` is a flat
+object, recorded on that entity as true from now and believed by `decided_by` (or
+`actor`); a value already on file is not repeated. The decision then cites everything
+currently known about the entity, not only `facts`. A retry that is given `facts` is
+evaluated at the present time. `audit_decision` returns the `decision_audit` report as
+JSON. Errors come back as text. `user_id` defaults to `"default"`, and another user's
+decision is reported as not found. `user_id` and `actor` are not authenticated.
 
 #### Decision signatures
 

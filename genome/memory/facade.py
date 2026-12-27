@@ -1392,21 +1392,16 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         *,
         user_id: str | None = None,
         agent_id: str | None = None,
-        include_decisions: bool = False,
     ) -> int:
-        """Delete all memories in scope. Returns the count deleted.
+        """Delete everything in scope. Returns the count deleted.
 
-        WARNING: if both user_id and agent_id are None, this covers every tenant.
+        WARNING: if both user_id and agent_id are None, this wipes every tenant.
 
-        Decision records, and the notes left by `admin_delete_decision`, are KEPT
-        by default: clearing a conversation or a user's recall should not erase
-        the account of what was decided and on what evidence. Kept decisions
-        still contain that evidence, so pass `include_decisions=True` when the
-        purpose is to erase a tenant's data completely.
+        This is the full erasure call: decision records, and the notes left by
+        `admin_delete_decision`, go too, although `update` and `delete` refuse to
+        touch them. A journal, if configured, keeps its history.
         """
         records = self.store.list_by_scope(user_id=user_id, agent_id=agent_id)
-        if not include_decisions:
-            records = [r for r in records if not self._is_decision(r)]
         for r in records:
             self.store.delete(r.id)
         if records:
@@ -1642,6 +1637,7 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         decided_by: str | None = None,
         retry_authority: str | None = None,
         rationale: str | None = None,
+        revises: str | None = None,
         user_id: str | None = None,
         agent_id: str | None = None,
         fact_ids: list[str] | None = None,
@@ -1649,13 +1645,14 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         """Persist an immutable, signed decision and the facts it relied on.
 
         `fact_ids` must name facts in the decision's tenant and on its entity.
-        To revise an earlier decision, use `retry_decision`.
+        To revise an earlier decision, prefer `retry_decision`. `revises=<id>` makes
+        the same checks, with `decided_by` as the actor.
         """
         from genome.memory.decisions import record_decision as _rd
         return _rd(
             self, outcome,
             entity_id=entity_id, valid_at=valid_at, decided_by=decided_by,
-            retry_authority=retry_authority, rationale=rationale,
+            retry_authority=retry_authority, rationale=rationale, revises=revises,
             user_id=user_id, agent_id=agent_id, fact_ids=fact_ids,
         )
 

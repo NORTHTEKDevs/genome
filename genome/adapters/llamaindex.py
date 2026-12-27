@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from genome.memory.decisions import PROTECTED_DECISION_OPERATORS
 from genome.memory.facade import Memory
 
 
@@ -70,8 +71,16 @@ class GenomeChatMemory:
         )
 
     def set(self, messages: list[Any]) -> None:
-        """Replace all messages in this session."""
-        self.memory.reset(user_id=self.session_id)
+        """Replace all messages in this session. Decision records stay.
+
+        Agent runtimes call this to rewrite history, so it is an ordinary edit,
+        not an erasure; `reset()` is the call that erases everything.
+        """
+        for r in self.memory.list_all(
+            user_id=self.session_id, include_quarantined=True
+        ):
+            if r.operator not in PROTECTED_DECISION_OPERATORS:
+                self.memory.delete(r.id, user_id=self.session_id)
         for m in messages:
             self.put(m)
 
@@ -85,7 +94,11 @@ class GenomeChatMemory:
         for retrieval-aware recall.
         """
         from llama_index.core.llms import ChatMessage, MessageRole
-        records = self.memory.list_all(user_id=self.session_id)
+        # Decisions are not chat turns: returned here, set(get()) would copy them.
+        records = [
+            r for r in self.memory.list_all(user_id=self.session_id)
+            if r.operator not in PROTECTED_DECISION_OPERATORS
+        ]
         records.sort(key=lambda r: r.created_at)
         out: list[ChatMessage] = []
         for r in records:
@@ -126,7 +139,7 @@ class GenomeChatMemory:
         return out
 
     def reset(self) -> None:
-        """Clear this session's history."""
+        """Erase everything in this session, decision records included."""
         self.memory.reset(user_id=self.session_id)
 
 

@@ -656,8 +656,8 @@ def create_app(memory: Memory | None = None):
         confirm: bool = Query(default=False),
     ):
         """Reset a scope. If both user_id and agent_id are omitted, requires
-        `confirm=true` as a guardrail against accidental global wipe. Decision
-        records are kept (see `Memory.reset`). When
+        `confirm=true` as a guardrail against accidental global wipe. Deletes
+        everything in the scope, decision records included. When
         GENOME_REQUIRE_SCOPE is set, the global (all-tenant) reset is disabled
         entirely -- a scope is mandatory.
         """

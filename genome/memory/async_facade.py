@@ -348,13 +348,12 @@ class AsyncMemory:
         *,
         user_id: str | None = None,
         agent_id: str | None = None,
-        include_decisions: bool = False,
     ) -> int:
+        """Delete everything in scope, decision records included."""
         return await asyncio.to_thread(
             self._sync.reset,
             user_id=user_id,
             agent_id=agent_id,
-            include_decisions=include_decisions,
         )
 
     async def consolidate(

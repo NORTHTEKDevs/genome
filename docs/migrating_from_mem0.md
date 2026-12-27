@@ -28,7 +28,7 @@ hits = m.search("what drinks does the user like?", user_id="alice", limit=5)
 | Add | `add(messages, user_id=...)` — `messages` is usually a list of `{"role","content"}` dicts | `add(text: str, user_id=..., agent_id=..., metadata=...)` — a **plain string**; returns the created record(s) |
 | Search | `search(query, user_id=..., limit=...)` → `{"results": [...]}` | `search(query, user_id=..., limit=...)` → **a list** of hits with `.score`, `.content`, `.record` |
 | Get / update / delete | `get(id)` / `update(id, data=...)` / `delete(id)` | `get(id, user_id=...)` / `update(id, content=..., metadata=...)` / `delete(id, user_id=...)` — pass the scope to enforce tenant isolation |
-| Clear a user | `delete_all(user_id=...)` | `reset(user_id=...)` (keeps decision records; add `include_decisions=True` to erase those too) |
+| Clear a user | `delete_all(user_id=...)` | `reset(user_id=...)` |
 | Extraction LLM | required on every `add()` (that's the cost) | **optional** — omit `llm_call` and `add()` stores the raw message locally with zero LLM calls; pass `llm_call=...` only if you want atomic-fact extraction |
 
 ### The two edits that catch people

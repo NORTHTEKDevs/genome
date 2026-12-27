@@ -118,29 +118,45 @@ def test_deleting_the_entity_and_facts_leaves_the_decision(decided):
     assert [f["fact_id"] for f in changes["deleted"]] == [fact.id]
 
 
-def test_reset_keeps_decisions_unless_told_otherwise(decided):
+def test_reset_erases_the_scope_decisions_included(decided):
     mem, *_, decision = decided
-    assert mem.reset(user_id="u1") == 2
-    assert mem.get_decision(decision.id).outcome == "approve"
-    assert mem.reset(user_id="u1", include_decisions=True) == 1
+    other = mem.record_decision("keep", user_id="u2")
+    second = mem.record_decision("ship", user_id="u1")
+    mem.admin_delete_decision(second.id, reason="leaves a protected note")
+    assert mem.reset(user_id="u1") == 4  # entity, fact, decision, deletion note
+    assert mem.count(user_id="u1") == 0
     assert mem.get_decision(decision.id) is None
+    assert mem.get_decision(other.id).outcome == "keep"
 
 
-async def _async_reset() -> tuple[int, int]:
+async def _async_reset() -> int:
     async with AsyncMemory(
         embedding_provider=FakeEmbeddingProvider(dim=16), decision_key=KEY
     ) as am:
         am._sync.record_decision("approve", user_id="u1")
-        return (
-            await am.reset(user_id="u1"),
-            await am.reset(user_id="u1", include_decisions=True),
-        )
+        return await am.reset(user_id="u1")
 
 
-def test_async_reset_follows_the_same_rule():
+def test_async_reset_erases_decisions_too():
     import asyncio
 
-    assert asyncio.run(_async_reset()) == (0, 1)
+    assert asyncio.run(_async_reset()) == 1
+
+
+def test_http_scope_delete_erases_decisions(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from genome.server.app import create_app
+
+    monkeypatch.setenv("GENOME_API_KEY", "k")
+    with _open() as m:
+        m.record_decision("approve", user_id="u1")
+        m.record_decision("approve", user_id="u2")
+        client = TestClient(create_app(memory=m), headers={"X-API-Key": "k"})
+        assert client.delete("/v1/scope", params={"user_id": "u1"}).json() == {"deleted": 1}
+        assert client.delete("/v1/scope").status_code == 400
+        assert m.count() == 1, "an unconfirmed global reset deletes nothing"
+        assert client.delete("/v1/scope", params={"confirm": "true"}).json() == {"deleted": 1}
 
 
 def test_admin_delete_requires_a_reason_and_records_it(decided):
@@ -169,17 +185,14 @@ def test_admin_delete_refuses_other_records(decided):
         mem.admin_delete_decision(eid, reason="x")
 
 
-def test_mcp_forget_and_reset_leave_decisions(monkeypatch):
+def test_mcp_forget_leaves_decisions(monkeypatch):
     with _open() as m:
         monkeypatch.setattr(mcp_server, "_mem", m)
         m.add("an ordinary note", user_id="u1")
-        decision = m.record_decision("approve", user_id="u1")
+        m.record_decision("approve", user_id="u1")
         out = mcp_server.forget("decision: approve", user_id="u1", min_score=0.0)
         assert "protected decision record" in out
         assert m.count(user_id="u1") == 2, "the runner-up is not deleted instead"
-
-        assert "Kept 1 protected" in mcp_server.reset_memories(user_id="u1")
-        assert m.get_decision(decision.id).outcome == "approve"
 
 
 def test_agent_tool_reports_the_refusal():
@@ -367,12 +380,69 @@ def test_unusable_decision_keys_are_rejected(key, error):
 # Retry and data access
 
 
-def test_record_decision_cannot_revise(decided):
+def test_revises_behaves_like_retry_decision(decided):
+    mem, eid, fact, decision = decided
+    revision = mem.record_decision("reject", revises=decision.id, decided_by="supervisor")
+    retried = mem.retry_decision(decision.id, "reject", actor="supervisor")
+    for made in (revision, retried):
+        assert (made.revises, made.entity_id, made.user_id) == (decision.id, eid, "u1")
+        assert (made.decided_by, made.retry_authority) == ("supervisor", "supervisor")
+        assert (made.valid_at, [f.fact_id for f in made.facts]) == (150.0, [fact.id])
+    chain = mem.decision_audit(revision.id)["revision_chain"]
+    assert [e["retry_was_authorized"] for e in chain] == [None, True, True]
+
+
+def test_revises_works_through_the_module_function_with_matching_arguments(decided):
     from genome.memory.decisions import record_decision
 
+    mem, eid, fact, decision = decided
+    revision = record_decision(
+        mem, "reject", revises=decision.id, decided_by="supervisor",
+        entity_id=eid, retry_authority="supervisor", user_id="u1", fact_ids=[fact.id],
+    )
+    assert revision.revises == decision.id
+
+
+@pytest.mark.parametrize("decided_by", [None, "", "a"])
+def test_revises_needs_a_decided_by_with_retry_authority(decided, decided_by):
     mem, *_, decision = decided
-    with pytest.raises(TypeError, match="revises"):
-        record_decision(mem, "reject", user_id="u1", revises=decision.id)
+    before = mem.count()
+    with pytest.raises(RetryAuthorityError):
+        # Naming yourself as the new authority does not grant it.
+        mem.record_decision(
+            "reject", revises=decision.id, decided_by=decided_by, retry_authority=decided_by
+        )
+    assert mem.count() == before
+
+
+def test_revises_is_refused_when_nobody_was_granted_retry(mem):
+    decision = mem.record_decision("approve", user_id="u1")
+    with pytest.raises(RetryAuthorityError):
+        mem.record_decision("reject", revises=decision.id)
+
+
+@pytest.mark.parametrize("scope", [{"user_id": "u2"}, {"agent_id": "other"}])
+def test_revises_does_not_cross_tenants(decided, scope):
+    mem, *_, decision = decided
+    with pytest.raises(MemoryNotFoundError):
+        mem.record_decision("x", revises=decision.id, decided_by="supervisor", **scope)
+
+
+def test_revises_needs_a_decision_on_the_same_entity_and_authority(decided):
+    mem, eid, _, decision = decided
+
+    def revise(target, **kwargs):
+        return mem.record_decision("x", revises=target, decided_by="supervisor", **kwargs)
+
+    with pytest.raises(MemoryNotFoundError):
+        revise("dec_hmac_nope")
+    with pytest.raises(ValueError, match="not a decision"):
+        revise(eid)
+    for user in ("u1", "u2"):
+        with pytest.raises(GenomeError, match="is about entity"):
+            revise(decision.id, entity_id=_entity(mem, user_id=user, name="Other"))
+    with pytest.raises(GenomeError, match="cannot change the retry authority"):
+        revise(decision.id, retry_authority="friend")
 
 
 def test_retry_is_the_checked_way_to_revise(decided):

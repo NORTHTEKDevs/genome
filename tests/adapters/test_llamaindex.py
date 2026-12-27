@@ -72,3 +72,14 @@ def test_sessions_isolated(mem):
     bob.put(ChatMessage(role=MessageRole.USER, content="bob msg"))
     assert [m.content for m in alice.get()] == ["alice msg"]
     assert [m.content for m in bob.get()] == ["bob msg"]
+
+
+def test_set_keeps_decisions_and_reset_erases_them(mem):
+    cm = GenomeChatMemory(memory=mem, session_id="s1")
+    decision = mem.record_decision("approve", user_id="s1")
+    cm.put(ChatMessage(role=MessageRole.USER, content="old"))
+    cm.set([ChatMessage(role=MessageRole.USER, content="new")])
+    assert [m.content for m in cm.get()] == ["new"], "a decision is not a chat turn"
+    assert mem.get_decision(decision.id).outcome == "approve"
+    cm.reset()
+    assert mem.count() == 0

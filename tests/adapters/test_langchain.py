@@ -121,3 +121,11 @@ def test_retriever_clear(mem):
     r = GenomeRetrieverMemory(memory=mem, user_id="alice")
     r.clear()
     assert mem.count(user_id="alice") == 0
+
+
+def test_clear_erases_decisions_too(mem):
+    mem.record_decision("approve", user_id="s1")
+    GenomeChatMessageHistory(memory=mem, session_id="s1").clear()
+    mem.record_decision("approve", user_id="u1")
+    GenomeRetrieverMemory(memory=mem, user_id="u1").clear()
+    assert mem.count() == 0

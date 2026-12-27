@@ -40,6 +40,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   by earlier releases are not marked, so review the dry run and use
   `--exclude-fact-type` for multi-valued attributes.
 - `Memory.may_retry_decision(...)`, and `fact_ids` on `retry_decision`.
+- **Decisions over MCP**: `record_decision`, `retry_decision` and
+  `audit_decision`. Evidence is given in plain words (`about="order 1042"`,
+  `facts={"status": "damaged"}`), so no entity or fact ids are needed. Each tool
+  is confined to its `user_id`, and a refused retry saves nothing. `recall` now
+  shows the `decision_id` of any decision it lists.
+- `Memory.record_decision(revises=...)`, which was only on the module function.
+- `genome.memory.entities.find_or_create_entity(memory, name, ...)`.
 
 ### Fixed
 
@@ -47,9 +54,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   resolution, `Memory.update`/`delete`, and the MCP `forget` tool. All of them now
   leave decisions alone; `update` and `delete` raise `DecisionProtectedError`
   (HTTP 409 on the REST server).
-- **Retry authority could be bypassed** with `record_decision(revises=...)`. That
-  argument is gone; `retry_decision` is the only way to revise a decision.
-  `may_retry_decision` accepts `user_id`/`agent_id` and is False outside them.
+- **Retry authority could be bypassed** with `record_decision(revises=...)`. It
+  now makes the same checks as `retry_decision`, with `decided_by` as the actor:
+  `RetryAuthorityError` unless `decided_by` holds the original's retry authority.
+  The revision keeps the original's tenant, entity and retry authority.
+  `retry_decision` is still the recommended call. `may_retry_decision`
+  accepts `user_id`/`agent_id` and is False outside them.
 - **A decision could cite another tenant's or another entity's facts.** `fact_ids`
   are now validated, with a clear error for ids that are missing or not facts.
 - **A revised explanation used today's facts** instead of the facts at the time
@@ -68,10 +78,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- **`Memory.reset`, `AsyncMemory.reset`, MCP `reset_memories` and
-  `DELETE /v1/scope` keep decision records.** Kept decisions still contain their
-  evidence, so pass `include_decisions=True` (Python API) when the purpose is to
-  erase a tenant's data completely.
+- **Resetting a scope is documented as the full erasure call.** `Memory.reset`,
+  `AsyncMemory.reset`, MCP `reset_memories`, `DELETE /v1/scope` and the adapters'
+  `clear()`/`reset()` delete everything in the scope, decision records included,
+  as they always have.
+- The LlamaIndex adapter's `set()` replaces the chat history without deleting
+  decision records, and `get()` no longer returns them as chat messages.
 - With a trust policy, `record_fact` raises `FactTrustError` when a lower-trust
   fact would start inside a higher-trust one. It used to store both. Record it
   under its own `believed_by` to keep the dissenting value.
