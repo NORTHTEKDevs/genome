@@ -9,6 +9,7 @@ into a single clean class that mirrors Mem0's API surface.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -1627,6 +1628,27 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         return _rtd(
             self, decision_id, outcome, actor=actor, rationale=rationale,
             valid_at=valid_at, user_id=user_id, agent_id=agent_id,
+        )
+
+    def repair_timelines(
+        self,
+        *,
+        dry_run: bool = True,
+        user_id: str | None = None,
+        agent_id: str | None = None,
+        entity_id: str | None = None,
+        fact_types: Collection[str] | None = None,
+        exclude_fact_types: Collection[str] = (),
+    ):
+        """Fix overlapping same-slot facts stored by earlier releases.
+
+        Never runs on its own. Dry run by default; see `genome.memory.repair`.
+        """
+        from genome.memory.repair import repair_timelines as _rt
+        return _rt(
+            self, dry_run=dry_run, user_id=user_id, agent_id=agent_id,
+            entity_id=entity_id, fact_types=fact_types,
+            exclude_fact_types=exclude_fact_types,
         )
 
     def merge_entity_facts(self, from_entity_id: str, to_entity_id: str) -> int:
