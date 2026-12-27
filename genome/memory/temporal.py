@@ -5,7 +5,8 @@ over specific time windows. Facts carry (valid_from, valid_until, fact_type,
 value) and support:
 
 - `record_fact`: assert a new fact about an entity as of a time
-- `invalidate_fact`: mark a fact as no longer true (sets valid_until)
+- `invalidate_fact`: mark a fact as no longer true (sets valid_until); it can
+  only shorten a fact, never reopen one
 - `entity_timeline`: return all facts about an entity, newest first
 - `facts_valid_at`: return facts that were true at a specific DOMAIN timestamp
 - `current_facts`: return facts that are true right now
@@ -36,11 +37,19 @@ from typing import Any
 
 import numpy as np
 
-from genome.errors import MemoryNotFoundError, ScopeError
+from genome.errors import GenomeError, MemoryNotFoundError, ScopeError
 from genome.memory.entities import ENTITY_OPERATOR
 from genome.memory.schema import MemoryRecord
 
 FACT_OPERATOR = "entity_fact"
+
+#: Set on facts written with ``invalidate_previous=False``. Those overlap on
+#: purpose (two hobbies), and the timeline repair must not mistake them for damage.
+COEXISTS_KEY = "coexists"
+
+
+class FactTrustError(GenomeError):
+    """Raised when a fact would overlap a higher-trust fact in its slot."""
 
 
 @dataclass
@@ -80,7 +89,7 @@ class EntityFact:
             metadata={k: v for k, v in m.items() if k not in {
                 "entity_id", "fact_type", "value", "valid_from", "valid_until",
                 "source_memory_id", "confidence", "believed_by",
-                "recorded_at", "interval_history",
+                "recorded_at", "interval_history", COEXISTS_KEY,
             }},
         )
 
@@ -133,14 +142,17 @@ def _until_or_inf(valid_until: float | None) -> float:
     return math.inf if valid_until is None else float(valid_until)
 
 
-def _intervals_overlap(
-    a_from: float,
-    a_until: float | None,
-    b_from: float,
-    b_until: float | None,
-) -> bool:
-    """Half-open [from, until) overlap. Touching endpoints do not overlap."""
-    return a_from < _until_or_inf(b_until) and b_from < _until_or_inf(a_until)
+def _interval(record: MemoryRecord) -> tuple[float, float]:
+    """A fact's [from, until) with an open end as infinity."""
+    return (
+        float(record.metadata.get("valid_from", 0)),
+        _until_or_inf(record.metadata.get("valid_until")),
+    )
+
+
+def _covers(record: MemoryRecord, timestamp: float) -> bool:
+    start, end = _interval(record)
+    return start <= timestamp < end
 
 
 def _same_slot(record: MemoryRecord, fact_type: str, believed_by: str | None) -> bool:
@@ -156,8 +168,12 @@ def _revise_fact_until(
     new_until: float | None,
     *,
     at: float,
+    extra: dict[str, Any] | None = None,
 ) -> None:
     """Set valid_until and append a transaction-time interval snapshot.
+
+    ``extra`` metadata is written in the same store update, so a note about the
+    revision can never be separated from the revision by a crash.
 
     Existing stores that predate interval_history keep their current window;
     the first revision writes the pre-change window into history so later
@@ -175,6 +191,8 @@ def _revise_fact_until(
     new_meta["interval_history"] = history
     if "recorded_at" not in new_meta:
         new_meta["recorded_at"] = record.created_at
+    if extra:
+        new_meta.update(extra)
     memory.store.update(record.id, metadata=new_meta, embedding=None)
 
 
@@ -240,7 +258,19 @@ def record_fact(
     fact that lands inside an already closed interval therefore shortens the
     earlier fact instead of sitting on top of it. The window ends at the next
     same-slot fact that starts later, so a backdated insert does not erase a
-    successor that was already recorded.
+    successor that was already recorded. When the window it lands in had been
+    ended with `invalidate_fact`, the new fact ends there too: the store was told
+    the slot has no value after that point, and a late fact is not evidence
+    otherwise.
+
+    With a trust policy (`supersede_requires_geq`), a fact never overlaps a
+    higher-trust fact in its slot, and never changes one. It is capped where the
+    next higher-trust fact starts, and refused with `FactTrustError` when its
+    `valid_from` falls inside a higher-trust fact. To keep the dissenting value,
+    record it under its own `believed_by`.
+
+    `invalidate_previous=False` opts out of all of the above: the fact coexists
+    with whatever else is in the slot (multi-valued attributes such as hobbies).
 
     `believed_by` attributes the fact to a believer (an agent id) in a shared
     store. Invalidation is believer-aware: a new fact only closes facts of the
@@ -319,47 +349,38 @@ def record_fact(
     fact_lock = getattr(memory, "_fact_mutation_lock", None)
     if fact_lock is not None:
         fact_lock.acquire()
-    # A late or backdated fact is capped at the next same-slot successor so
-    # the timeline stays non-overlapping for that believer: this fact covers
-    # [now, successor_from), and later facts keep their own windows.
-    incoming_trust = _fact_trust(memory, source_memory_id)
     new_valid_until: float | None = None
-    recorded_at = time.time()
     try:
-        # Fit the new fact into this believer's timeline, including closed
-        # intervals. A late fact at T splits whatever same-slot fact covered T
-        # and lasts until the next already-recorded successor.
+        incoming_trust = _fact_trust(memory, source_memory_id)
+        recorded_at = time.time()
         if invalidate_previous:
+            # Retired facts (empty intervals) were never valid, so they neither
+            # cap the new fact nor need closing.
             slot = [
                 prior for prior in _fact_records_for_entity(memory, entity_id)
                 if _same_slot(prior, fact_type, believed_by)
+                and _interval(prior)[0] < _interval(prior)[1]
             ]
-            closable = [
-                prior for prior in slot
-                if not _refuse_close(memory, incoming_trust, prior)
-            ]
-            successors = [
-                float(prior.metadata.get("valid_from", 0))
-                for prior in closable
-                if float(prior.metadata.get("valid_from", 0)) > now
-            ]
-            if successors:
-                new_valid_until = min(successors)
-            for prior in closable:
-                prior_from = float(prior.metadata.get("valid_from", 0))
-                prior_until = prior.metadata.get("valid_until")
-                if not _intervals_overlap(
-                    prior_from, prior_until, now, new_valid_until
-                ):
-                    continue
-                if prior_from < now:
-                    # Prior started before us: close it as we open.
-                    _revise_fact_until(memory, prior, now, at=recorded_at)
-                else:
-                    # Same start (or a start inside our window, which the
-                    # successor cap prevents): retire the prior as an empty
-                    # interval so this fact owns [now, next).
-                    _revise_fact_until(memory, prior, prior_from, at=recorded_at)
+            covering = [prior for prior in slot if _covers(prior, now)]
+            for prior in covering:
+                if _refuse_close(memory, incoming_trust, prior):
+                    raise FactTrustError(
+                        f"fact {fact_type!r} valid from {now} would overlap "
+                        f"higher-trust fact {prior.id} on entity {entity_id}",
+                        hint=(
+                            "A lower-trust source cannot contradict a higher-trust "
+                            "fact. Record it with its own believed_by to keep both."
+                        ),
+                    )
+            caps = [_interval(prior)[0] for prior in slot if _interval(prior)[0] > now]
+            if covering:
+                caps.append(max(_interval(prior)[1] for prior in covering))
+            cap = min(caps, default=math.inf)
+            new_valid_until = None if math.isinf(cap) else cap
+            for prior in covering:
+                # A prior with the same start becomes an empty interval: retired,
+                # still on the timeline, valid at no domain time.
+                _revise_fact_until(memory, prior, now, at=recorded_at)
 
         fact_meta: dict[str, Any] = {
             "entity_id": entity_id,
@@ -376,6 +397,8 @@ def record_fact(
         }
         if believed_by is not None:
             fact_meta["believed_by"] = believed_by
+        if not invalidate_previous:
+            fact_meta[COEXISTS_KEY] = True
         fact_record = MemoryRecord(
             content=rendered,
             embedding=np.asarray(embedding, dtype=np.float32),
@@ -402,20 +425,44 @@ def invalidate_fact(
     *,
     at: float | None = None,
 ) -> EntityFact | None:
-    """Mark a fact as no longer true (sets valid_until). Returns the updated fact."""
-    rec = memory.store.get(fact_id)
-    if rec is None:
-        return None
-    if rec.operator != FACT_OPERATOR:
-        raise ValueError(f"{fact_id} is not an entity_fact record")
-    # Serialize the read-modify-write with record_fact so a concurrent
-    # record_fact on the same slot can't lost-update this close (same lock
-    # that protects the timeline invariant in record_fact).
+    """Mark a fact as no longer true from `at` (default: now) onward.
+
+    Returns the fact as it now stands, or None if the id does not exist.
+
+    Invalidation only ever shortens a fact:
+
+    - `at` inside the fact's window ends it there. `at == valid_from` retires it
+      completely (an empty window, valid at no time).
+    - `at` on or after the current `valid_until` is a no-op: the fact had already
+      stopped being true, and moving its end later would reopen it. Nothing is
+      written, so the knowledge-time history gains no entry.
+    - `at` before `valid_from` raises GenomeError, since a window cannot end
+      before it starts. This includes invalidating a future-dated fact without
+      `at`; pass `at=fact.valid_from` to retire one.
+    """
+    if at is not None and not math.isfinite(float(at)):
+        raise ValueError(f"at must be a finite epoch, got {at!r}")
     fact_lock = getattr(memory, "_fact_mutation_lock", None)
     if fact_lock is not None:
         fact_lock.acquire()
     try:
-        close_at = at if at is not None else time.time()
+        # Read under the lock record_fact holds: a window read before it could
+        # already have been shortened, and writing it back would undo that.
+        rec = memory.store.get(fact_id)
+        if rec is None:
+            return None
+        if rec.operator != FACT_OPERATOR:
+            raise ValueError(f"{fact_id} is not an entity_fact record")
+        close_at = float(at) if at is not None else time.time()
+        start, end = _interval(rec)
+        if close_at < start:
+            raise GenomeError(
+                f"cannot invalidate fact {fact_id} at {close_at}: it is only "
+                f"valid from {start}",
+                hint="Pass at=fact.valid_from to retire the fact completely.",
+            )
+        if close_at >= end:
+            return EntityFact.from_record(rec)
         _revise_fact_until(memory, rec, close_at, at=time.time())
     finally:
         if fact_lock is not None:
@@ -678,6 +725,7 @@ def merge_entity_facts(
 __all__ = [
     "FACT_OPERATOR",
     "EntityFact",
+    "FactTrustError",
     "record_fact",
     "invalidate_fact",
     "entity_timeline",

@@ -16,6 +16,7 @@ from genome.explain import explain_search
 from genome.firewall import PROVENANCE_KEY, TrustPolicy, trust_of
 from genome.memory.entities import ENTITY_OPERATOR, MENTIONS
 from genome.memory.schema import MemoryRecord
+from genome.memory.temporal import FactTrustError
 
 # -- #4: a caller cannot forge provenance via metadata ----------------------
 
@@ -73,13 +74,14 @@ def test_low_trust_fact_cannot_close_high_trust_fact():
 
     m.record_fact(ent.id, "location", "Anchorage", valid_from=1700000000.0,
                   source_memory_id=user_src.id)
-    m.record_fact(ent.id, "location", "Attacker City", valid_from=1700000100.0,
-                  source_memory_id=web_src.id)
+    with pytest.raises(FactTrustError):
+        m.record_fact(ent.id, "location", "Attacker City", valid_from=1700000100.0,
+                      source_memory_id=web_src.id)
 
     current = [f for f in m.current_facts(ent.id, user_id="u1")
                if f.fact_type == "location"]
     values = {f.value for f in current}
-    assert "Anchorage" in values, "web fact must NOT close the user's fact"
+    assert values == {"Anchorage"}, "web fact must neither close nor overlap the user's"
     m.close()
 
 
