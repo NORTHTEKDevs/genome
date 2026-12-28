@@ -2,6 +2,7 @@
 
 Design goals:
 - 1:1 mapping to Memory API (add/search/get/update/delete/reset/synthesize/link/related)
+- Decisions and fact history, by subject name (see genome.memory.by_name)
 - Auto-generated OpenAPI spec at /docs
 - Health check at /health (touches the store)
 - Configuration via env vars so Docker deployment is trivial
@@ -16,6 +17,8 @@ Env vars:
                                 every endpoint returns 503, so the server is never
                                 accidentally exposed unauthenticated. The opt-in
                                 serves only direct loopback clients (not proxied).
+- GENOME_DECISION_KEY        -- if set, signs decision records (HMAC-SHA256). Keep it:
+                                decisions signed with it cannot be read without it
 - GENOME_REQUIRE_SCOPE       -- set to "1" to require user_id/agent_id on every data
                                 operation and disable the global (all-tenant) reset.
                                 Enforces per-tenant isolation at the API boundary.
@@ -38,6 +41,8 @@ from __future__ import annotations
 
 import hmac
 import os
+import time
+from contextlib import contextmanager
 from typing import Any
 
 # With `from __future__ import annotations`, FastAPI resolves a dependency's type
@@ -47,26 +52,45 @@ from typing import Any
 # starlette are optional deps, but app.py only loads when the server is in use.
 try:
     from starlette.requests import Request
+    from starlette.responses import Response
 except ImportError:  # pragma: no cover - create_app raises a friendly error first
     Request = Any  # type: ignore[assignment,misc]
+    Response = Any  # type: ignore[assignment,misc]
 
 import genome
-from genome.memory.decisions import DecisionProtectedError
+from genome.errors import MemoryNotFoundError
+from genome.memory.by_name import (
+    decisions_about,
+    facts_known_about,
+    record_decision_about,
+    retry_decision_with_facts,
+)
+from genome.memory.decision_integrity import (
+    DecisionIntegrityError,
+    decision_key_from_env,
+)
+from genome.memory.decisions import DecisionProtectedError, RetryAuthorityError
 from genome.memory.facade import Memory
 from genome.observability import get_error_capture, get_metrics
 from genome.server.models import (
     _MAX_ID_LEN,
+    _MAX_NOTE_LEN,
     AddRequest,
     ClearedResponse,
     CountResponse,
+    DecisionOut,
     DeleteResponse,
     EdgeResponse,
     ErrorsResponse,
+    FactOut,
     HealthResponse,
     LinkRequest,
     MetricsSnapshot,
+    RecordDecisionRequest,
+    RecordedDecisionOut,
     RecordOut,
     ResetResponse,
+    RetryDecisionRequest,
     SearchHit,
     SearchRequest,
     SynthesizeRequest,
@@ -182,9 +206,13 @@ def _build_memory_from_env() -> Memory:
             embedding_provider=provider,
             cache_size=cache_size,
             trust_policy=trust_policy,
+            decision_key=decision_key_from_env(),
         )
     return Memory(
-        storage=storage, cache_size=cache_size, trust_policy=trust_policy
+        storage=storage,
+        cache_size=cache_size,
+        trust_policy=trust_policy,
+        decision_key=decision_key_from_env(),
     )
 
 
@@ -511,11 +539,17 @@ def create_app(memory: Memory | None = None):
     )
     def delete_memory(
         memory_id: str,
+        erase: bool = Query(default=False),
         user_id: str | None = Query(default=None),
         agent_id: str | None = Query(default=None),
     ):
+        """Delete a memory. A deleted fact stays visible to `GET /v1/facts` for
+        times before the deletion; `erase=true` keeps nothing, and also works on a
+        fact that was already deleted."""
         _require_scope(user_id, agent_id)
-        ok = _memory().delete(memory_id, user_id=user_id, agent_id=agent_id)
+        ok = _memory().delete(
+            memory_id, erase=erase, user_id=user_id, agent_id=agent_id
+        )
         if not ok:
             raise HTTPException(status_code=404, detail="memory not found")
         return DeleteResponse(deleted=True, id=memory_id)
@@ -533,15 +567,7 @@ def create_app(memory: Memory | None = None):
             limit=req.limit,
             filter_parents=req.filter_parents,
         )
-        return [
-            SearchHit(
-                id=r.id,
-                content=r.content,
-                score=r.score,
-                metadata=r.record.metadata,
-            )
-            for r in results
-        ]
+        return [SearchHit.from_result(r) for r in results]
 
     @app.post(
         "/v1/search/quarantined", response_model=list[SearchHit],
@@ -562,15 +588,7 @@ def create_app(memory: Memory | None = None):
             agent_id=req.agent_id,
             limit=req.limit,
         )
-        return [
-            SearchHit(
-                id=r.id,
-                content=r.content,
-                score=r.score,
-                metadata=r.record.metadata,
-            )
-            for r in results
-        ]
+        return [SearchHit.from_result(r) for r in results]
 
     @app.post(
         "/v1/synthesize", response_model=RecordOut,
@@ -646,6 +664,153 @@ def create_app(memory: Memory | None = None):
             raise HTTPException(status_code=400, detail=str(e)) from e
         return [RecordOut.from_record(r) for r in recs]
 
+    @contextmanager
+    def _decision_errors():
+        """Turn the library's refusals into status codes. Order matters: every one
+        of these is a ValueError."""
+        try:
+            yield
+        except MemoryNotFoundError:
+            raise HTTPException(status_code=404, detail="decision not found") from None
+        except RetryAuthorityError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
+        except DecisionIntegrityError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    @app.post(
+        "/v1/decisions", response_model=RecordedDecisionOut, status_code=201,
+        dependencies=[Depends(require_api_key)],
+    )
+    def record_decision(req: RecordDecisionRequest, response: Response):
+        """Record a decision permanently, with the facts it was based on.
+
+        `facts` need `about`, and are also remembered as currently true. With
+        `issue_retry_token`, the answer carries a `retry_token` that every retry must
+        present. It is returned this once; only a hash is stored.
+        """
+        _require_scope(req.user_id, req.agent_id)
+        with _decision_errors():
+            decision = record_decision_about(_memory(), **req.model_dump())
+        response.headers["Cache-Control"] = "no-store"
+        return RecordedDecisionOut.from_decision(
+            decision, retry_token=decision.retry_token
+        )
+
+    @app.get(
+        "/v1/decisions", response_model=list[DecisionOut],
+        dependencies=[Depends(require_api_key)],
+    )
+    def list_decisions(
+        about: str | None = Query(default=None, max_length=_MAX_NOTE_LEN),
+        limit: int = Query(default=50, ge=1, le=500),
+        user_id: str | None = Query(default=None, max_length=_MAX_ID_LEN),
+        agent_id: str | None = Query(default=None, max_length=_MAX_ID_LEN),
+    ):
+        """Decisions in scope, newest first, optionally about one subject.
+
+        A retry names its original in `revises`. An altered record is listed with
+        `integrity: "invalid"`. `about` matches the exact user_id and agent_id it was
+        recorded with.
+        """
+        _require_scope(user_id, agent_id)
+        scope = {"user_id": user_id, "agent_id": agent_id, "limit": limit}
+        decisions = (
+            _memory().list_decisions(**scope) if about is None
+            else decisions_about(_memory(), about, **scope)
+        )
+        return [DecisionOut.from_decision(d) for d in decisions]
+
+    @app.get(
+        "/v1/decisions/{decision_id}", response_model=DecisionOut,
+        dependencies=[Depends(require_api_key)],
+    )
+    def get_decision(
+        decision_id: str,
+        user_id: str | None = Query(default=None, max_length=_MAX_ID_LEN),
+        agent_id: str | None = Query(default=None, max_length=_MAX_ID_LEN),
+    ):
+        """One decision as recorded. 409 if the stored record was altered."""
+        _require_scope(user_id, agent_id)
+        with _decision_errors():
+            decision = _memory().get_decision(
+                decision_id, user_id=user_id, agent_id=agent_id
+            )
+            if decision is None:
+                raise MemoryNotFoundError(decision_id)
+        return DecisionOut.from_decision(decision)
+
+    @app.get(
+        "/v1/decisions/{decision_id}/audit", dependencies=[Depends(require_api_key)]
+    )
+    def audit_decision(
+        decision_id: str,
+        user_id: str | None = Query(default=None, max_length=_MAX_ID_LEN),
+        agent_id: str | None = Query(default=None, max_length=_MAX_ID_LEN),
+    ) -> dict[str, Any]:
+        """Explain a decision: its evidence, what has changed since, who disagrees,
+        its full revision chain, and whether the record is intact."""
+        _require_scope(user_id, agent_id)
+        with _decision_errors():
+            return _memory().decision_audit(
+                decision_id, user_id=user_id, agent_id=agent_id
+            )
+
+    @app.post(
+        "/v1/decisions/{decision_id}/retry", response_model=DecisionOut, status_code=201,
+        dependencies=[Depends(require_api_key)],
+    )
+    def retry_decision(decision_id: str, req: RetryDecisionRequest):
+        """Decide again. The original is kept, and the new decision links to it.
+
+        403 unless `actor` is the original's `retry_authority` (when it names one) and
+        `retry_token` is right (when one was issued). A refusal saves nothing.
+        """
+        _require_scope(req.user_id, req.agent_id)
+        with _decision_errors():
+            decision = retry_decision_with_facts(
+                _memory(), decision_id, **req.model_dump()
+            )
+        return DecisionOut.from_decision(decision)
+
+    @app.get(
+        "/v1/facts", response_model=list[FactOut],
+        dependencies=[Depends(require_api_key)],
+    )
+    def facts_known_at(
+        about: str | None = Query(default=None, max_length=_MAX_NOTE_LEN),
+        entity_id: str | None = Query(default=None, max_length=_MAX_ID_LEN),
+        known_at: float | None = Query(default=None),
+        valid_at: float | None = Query(default=None),
+        user_id: str | None = Query(default=None, max_length=_MAX_ID_LEN),
+        agent_id: str | None = Query(default=None, max_length=_MAX_ID_LEN),
+    ):
+        """The facts on file about one subject as of `known_at` (Unix seconds,
+        default now), newest first.
+
+        Facts learned later are left out; facts deleted since are included. `valid_at`
+        narrows the answer to facts true at that time. Name the subject with either
+        `about` or `entity_id`.
+        """
+        _require_scope(user_id, agent_id)
+        if (about is None) == (entity_id is None):
+            raise HTTPException(
+                status_code=400, detail="pass exactly one of about or entity_id"
+            )
+        when = {
+            "known_at": time.time() if known_at is None else known_at,
+            "valid_at": valid_at,
+            "user_id": user_id,
+            "agent_id": agent_id,
+        }
+        with _decision_errors():
+            facts = (
+                facts_known_about(_memory(), about, **when) if about is not None
+                else _memory().facts_known_at(entity_id, **when)
+            )
+        return [FactOut.from_fact(f) for f in facts]
+
     @app.delete(
         "/v1/scope", response_model=ResetResponse,
         dependencies=[Depends(require_api_key)],
@@ -657,7 +822,7 @@ def create_app(memory: Memory | None = None):
     ):
         """Reset a scope. If both user_id and agent_id are omitted, requires
         `confirm=true` as a guardrail against accidental global wipe. Deletes
-        everything in the scope, decision records included. When
+        everything in the scope, decision records and fact history included. When
         GENOME_REQUIRE_SCOPE is set, the global (all-tenant) reset is disabled
         entirely -- a scope is mandatory.
         """

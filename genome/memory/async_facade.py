@@ -16,6 +16,7 @@ or async `llm_call` for LLMExtractor -- if async, we await it directly.
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import threading
 from collections.abc import Awaitable, Callable
@@ -111,6 +112,18 @@ def _is_coroutine_fn(fn: Any) -> bool:
     # inspect's answers the same on 3.11-3.14 for plain and async functions,
     # bound methods, partials, AsyncMock and MagicMock (compared on each).
     return inspect.iscoroutinefunction(fn)
+
+
+def _in_thread(method: Callable[..., Any]) -> Callable[..., Awaitable[Any]]:
+    """The awaitable form of a `Memory` method, with its signature and docstring."""
+
+    @functools.wraps(method)
+    async def call(self: AsyncMemory, *args: Any, **kwargs: Any) -> Any:
+        return await asyncio.to_thread(
+            getattr(self._sync, method.__name__), *args, **kwargs
+        )
+
+    return call
 
 
 class AsyncMemory:
@@ -245,11 +258,13 @@ class AsyncMemory:
         self,
         memory_id: str,
         *,
+        erase: bool = False,
         user_id: str | None = None,
         agent_id: str | None = None,
     ) -> bool:
+        """Delete a memory; `erase=True` keeps no history. See `Memory.delete`."""
         return await asyncio.to_thread(
-            self._sync.delete, memory_id, user_id=user_id, agent_id=agent_id,
+            self._sync.delete, memory_id, erase=erase, user_id=user_id, agent_id=agent_id,
         )
 
     async def search(
@@ -326,6 +341,30 @@ class AsyncMemory:
             self._sync.related, memory_id, relation,
             direction=direction, user_id=user_id, agent_id=agent_id,
         )
+
+    # ---------- entities, facts and history (async) ----------
+
+    find_or_create_entity = _in_thread(Memory.find_or_create_entity)
+    list_entities = _in_thread(Memory.list_entities)
+    record_fact = _in_thread(Memory.record_fact)
+    invalidate_fact = _in_thread(Memory.invalidate_fact)
+    entity_timeline = _in_thread(Memory.entity_timeline)
+    current_facts = _in_thread(Memory.current_facts)
+    facts_valid_at = _in_thread(Memory.facts_valid_at)
+    facts_known_at = _in_thread(Memory.facts_known_at)
+    merge_entity_facts = _in_thread(Memory.merge_entity_facts)
+    repair_timelines = _in_thread(Memory.repair_timelines)
+
+    # ---------- decisions (async) ----------
+
+    record_decision = _in_thread(Memory.record_decision)
+    get_decision = _in_thread(Memory.get_decision)
+    list_decisions = _in_thread(Memory.list_decisions)
+    explain_decision = _in_thread(Memory.explain_decision)
+    may_retry_decision = _in_thread(Memory.may_retry_decision)
+    retry_decision = _in_thread(Memory.retry_decision)
+    decision_audit = _in_thread(Memory.decision_audit)
+    admin_delete_decision = _in_thread(Memory.admin_delete_decision)
 
     # ---------- housekeeping (async) ----------
 

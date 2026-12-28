@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from genome.memory.decisions import decision_to_dict, public_metadata
+
 try:
     from pydantic import BaseModel, ConfigDict, Field
 except ImportError:  # pragma: no cover
@@ -25,6 +27,7 @@ except ImportError:  # pragma: no cover
 # (MemoryRecord rejecting deep in the stack with a generic "internal error").
 _MAX_ID_LEN = 256
 _MAX_CONTENT_LEN = 100_000  # mirrors MemoryRecord.MAX_CONTENT_LEN
+_MAX_NOTE_LEN = 10_000  # outcomes, rationales and subject names
 
 
 class AddRequest(BaseModel):
@@ -99,7 +102,7 @@ class RecordOut(BaseModel):
             access_count=r.access_count,
             parents=r.parents,
             operator=r.operator,
-            metadata=r.metadata,
+            metadata=public_metadata(r),
         )
 
 
@@ -108,6 +111,102 @@ class SearchHit(BaseModel):
     content: str
     score: float
     metadata: dict[str, Any]
+
+    @classmethod
+    def from_result(cls, r) -> SearchHit:
+        return cls(
+            id=r.id, content=r.content, score=r.score, metadata=public_metadata(r.record)
+        )
+
+
+class RecordDecisionRequest(BaseModel):
+    outcome: str = Field(..., min_length=1, max_length=_MAX_NOTE_LEN)
+    about: str | None = Field(default=None, max_length=_MAX_NOTE_LEN)
+    """The person, company or thing decided on. Needed when ``facts`` are given."""
+    facts: dict[str, str | int | float | bool] | None = Field(default=None, max_length=100)
+    rationale: str | None = Field(default=None, max_length=_MAX_NOTE_LEN)
+    decided_by: str | None = Field(default=None, max_length=_MAX_ID_LEN)
+    retry_authority: str | None = Field(default=None, max_length=_MAX_ID_LEN)
+    issue_retry_token: bool = False
+    user_id: str | None = Field(default=None, max_length=_MAX_ID_LEN)
+    agent_id: str | None = Field(default=None, max_length=_MAX_ID_LEN)
+
+
+class RetryDecisionRequest(BaseModel):
+    outcome: str = Field(..., min_length=1, max_length=_MAX_NOTE_LEN)
+    actor: str = Field(..., min_length=1, max_length=_MAX_ID_LEN)
+    retry_token: str | None = Field(default=None, max_length=_MAX_ID_LEN)
+    facts: dict[str, str | int | float | bool] | None = Field(default=None, max_length=100)
+    rationale: str | None = Field(default=None, max_length=_MAX_NOTE_LEN)
+    user_id: str | None = Field(default=None, max_length=_MAX_ID_LEN)
+    agent_id: str | None = Field(default=None, max_length=_MAX_ID_LEN)
+
+
+class EvidenceOut(BaseModel):
+    """One fact as it stood when a decision was recorded."""
+    fact_id: str
+    fact_type: str
+    value: str
+    valid_from: float
+    valid_until: float | None
+    believed_by: str | None
+    source_memory_id: str | None
+    confidence: float
+
+
+class DecisionOut(BaseModel):
+    id: str
+    outcome: str
+    decided_at: float
+    decided_by: str | None
+    retry_authority: str | None
+    requires_retry_token: bool
+    entity_id: str | None
+    valid_at: float | None
+    known_at: float
+    facts: list[EvidenceOut]
+    rationale: str | None
+    revises: str | None
+    user_id: str | None
+    agent_id: str | None
+    integrity: str
+
+    @classmethod
+    def from_decision(cls, decision, **extra) -> DecisionOut:
+        return cls(**decision_to_dict(decision), **extra)
+
+
+class RecordedDecisionOut(DecisionOut):
+    """The answer to recording a decision: the only one that carries a retry token."""
+    retry_token: str | None
+
+
+class FactOut(BaseModel):
+    fact_id: str
+    entity_id: str
+    fact_type: str
+    value: str
+    valid_from: float
+    valid_until: float | None
+    believed_by: str | None
+    source_memory_id: str | None
+    confidence: float
+    recorded_at: float | None
+
+    @classmethod
+    def from_fact(cls, f) -> FactOut:
+        return cls(
+            fact_id=f.id,
+            entity_id=f.entity_id,
+            fact_type=f.fact_type,
+            value=f.value,
+            valid_from=f.valid_from,
+            valid_until=f.valid_until,
+            believed_by=f.believed_by,
+            source_memory_id=f.source_memory_id,
+            confidence=f.confidence,
+            recorded_at=f.recorded_at,
+        )
 
 
 class HealthResponse(BaseModel):

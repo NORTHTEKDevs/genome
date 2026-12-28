@@ -294,6 +294,32 @@ def persist_entities_for_memory(
     )
 
 
+def find_entities(
+    memory: Memory,
+    name: str,
+    *,
+    user_id: str | None = None,
+    agent_id: str | None = None,
+    include_removed: bool = False,
+) -> list[MemoryRecord]:
+    """The entities with this name in exactly this scope, oldest first.
+
+    ``include_removed`` adds deleted ones that the store kept for history.
+    """
+    records = memory.store.list_by_scope(user_id=user_id, agent_id=agent_id)
+    if include_removed:
+        records += memory.store.list_retired(user_id=user_id, agent_id=agent_id)
+    return sorted(
+        (
+            r for r in records
+            if r.operator == ENTITY_OPERATOR
+            and (r.user_id, r.agent_id) == (user_id, agent_id)
+            and _norm(r.metadata.get("entity_name", r.content)) == _norm(name)
+        ),
+        key=lambda r: r.created_at,
+    )
+
+
 def find_or_create_entity(
     memory: Memory,
     name: str,
@@ -313,13 +339,9 @@ def find_or_create_entity(
         raise ValueError("entity name must be a non-empty string")
     embedding = np.asarray(memory.embed.encode(name), dtype=np.float32)
     with memory._entity_mutation_lock:
-        matches = [
-            r for r in list_entities(memory, user_id=user_id, agent_id=agent_id)
-            if (r.user_id, r.agent_id) == (user_id, agent_id)
-            and _norm(r.metadata.get("entity_name", r.content)) == _norm(name)
-        ]
+        matches = find_entities(memory, name, user_id=user_id, agent_id=agent_id)
         if matches:
-            return min(matches, key=lambda r: r.created_at)
+            return matches[0]
         entity = MemoryRecord(
             content=name,
             embedding=embedding,
@@ -381,6 +403,8 @@ __all__ = [
     "RegexEntityExtractor",
     "LLMEntityExtractor",
     "EntityPersistResult",
+    "find_entities",
+    "find_or_create_entity",
     "persist_entities_for_memory",
     "list_entities",
     "memories_mentioning",

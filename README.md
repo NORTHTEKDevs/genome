@@ -160,7 +160,7 @@ Run `genome-mcp --print-config` and paste what it prints instead: the same block
 paths. [Details ↓](#use-it-as-an-mcp-server-fully-local-memory-for-any-agent)
 
 Tools the agent gets: **`remember`**, **`recall`**, **`forget`**, **`reset_memories`**,
-**`record_decision`**, **`retry_decision`**, **`audit_decision`**.
+**`record_decision`**, **`retry_decision`**, **`audit_decision`**, **`facts_known_at`**.
 Memories persist locally in `~/.genome/memories.db`. [Full MCP details ↓](#use-it-as-an-mcp-server-fully-local-memory-for-any-agent)
 
 ## GENOME vs Mem0 at a glance
@@ -268,6 +268,11 @@ LLM-ingest memory system cannot do in principle:
   `retry_decision()` requires a separate retry-authority grant, as does
   `record_decision(revises=...)`.
 
+- **Deleting keeps history; erasing does not.** `delete(fact_id)` hides a fact from
+  every current query, while `facts_known_at` still shows it for the time before. No
+  journal is needed. `delete(fact_id, erase=True)` and `reset(user_id=...)` keep
+  nothing ([which call does what](./docs/api_reference.md#deleting-and-erasing)).
+
 - **Decisions you can audit.** Consolidation, `forget`, `update` and `delete`
   leave decision records alone, and `decision_audit()` reports the original
   evidence, what has changed since, each agent's account, and every retry. Pass a
@@ -277,6 +282,16 @@ LLM-ingest memory system cannot do in principle:
 
   ```python
   m = Memory(storage="mem.db", decision_key=os.environb[b"GENOME_DECISION_KEY"])
+  ```
+
+- **Retries that need a secret, not just a name.** `retry_authority="manager"` stops
+  mistakes, but anyone can claim to be the manager. A retry token cannot be claimed:
+
+  ```python
+  decision = m.record_decision("approve refund", retry_authority="manager",
+                               issue_retry_token=True)
+  token = decision.retry_token      # returned once; only a hash is stored
+  m.retry_decision(decision.id, "deny refund", actor="manager", retry_token=token)
   ```
 
 - **A neutral benchmark harness** (`benchmarks/neutral/`): run GENOME, Mem0, and a
@@ -389,9 +404,9 @@ into `~/Library/Application Support/Claude/claude_desktop_config.json` (Claude D
 Settings > Developer > Edit Config) and restart the app.
 
 Tools the agent gets: **`remember`** (store a fact/preference, local + 0 LLM), **`recall`**
-(semantic search), **`forget`** (delete the memory matching a query), **`reset_memories`**
-(erase everything stored for a user, decisions included), and
-[three decision tools](#decisions-over-mcp).
+(semantic search), **`forget`** (delete the memory matching a query; `erase=true` keeps no
+history), **`reset_memories`** (erase everything stored for a user, decisions included), and
+[four decision and history tools](#decisions-over-mcp).
 Memories persist in `~/.genome/memories.db` (override with the
 `GENOME_MCP_DB` env var). Run standalone with `genome-mcp` or `python -m genome.mcp.server`.
 
@@ -399,9 +414,10 @@ Memories persist in `~/.genome/memories.db` (override with the
 
 | Tool | What it does |
 |---|---|
-| `record_decision(outcome, about, facts, rationale, decided_by, retry_authority)` | Save a decision and the facts behind it. Only `outcome` is required. Returns a `decision_id`. |
-| `retry_decision(decision_id, outcome, actor, facts, rationale)` | Decide again. Only the decision's `retry_authority` may; the original is kept. |
+| `record_decision(outcome, about, facts, rationale, decided_by, retry_authority, issue_retry_token)` | Save a decision and the facts behind it. Only `outcome` is required. Returns a `decision_id`, and a `retry_token` if asked. |
+| `retry_decision(decision_id, outcome, actor, facts, rationale, retry_token)` | Decide again. Only the decision's `retry_authority` may, with its token if it has one; the original is kept. |
 | `audit_decision(decision_id)` | Explain it: a JSON report with the original evidence, what has changed since, who disagrees, and every retry. |
+| `facts_known_at(about, known_at)` | The facts on file about something, now or at a past date, including ones forgotten since. |
 
 ```text
 record_decision(outcome="approve refund", about="order 1042", facts={"status": "damaged"},
@@ -409,12 +425,15 @@ record_decision(outcome="approve refund", about="order 1042", facts={"status": "
 retry_decision(decision_id="dec_...", outcome="deny refund", actor="manager",
                facts={"status": "used"})
 audit_decision(decision_id="dec_...")
+facts_known_at(about="order 1042", known_at="2026-12-01")
 ```
 
 Each also takes `user_id` and never sees another user's decisions. `recall` shows the
 `decision_id` of any decision it finds. `forget` will not delete a decision;
 `reset_memories` erases a user completely. The names in `actor` and `user_id` are taken at
-the client's word, so these checks guard against mistakes, not against a hostile client.
+the client's word, so these checks guard against mistakes, not against a hostile client. For
+retries, `issue_retry_token=true` closes that gap: the token appears once in the reply, so
+keep it away from agents that should not retry. Set `GENOME_DECISION_KEY` to sign decisions.
 
 ## Run it as an HTTP API
 
@@ -440,6 +459,22 @@ curl -X POST localhost:8080/v1/memories \
 curl -X POST localhost:8080/v1/search \
   -H 'Content-Type: application/json' \
   -d '{"query": "Where did Ada meet Lin?", "user_id": "u1", "limit": 5}'
+```
+
+Decisions and fact history work as they do [over MCP](#decisions-over-mcp):
+
+```bash
+curl -X POST localhost:8080/v1/decisions \
+  -H 'Content-Type: application/json' \
+  -d '{"outcome": "approve refund", "about": "order 1042", "facts": {"status": "damaged"},
+       "retry_authority": "manager", "issue_retry_token": true, "user_id": "u1"}'
+
+curl -X POST localhost:8080/v1/decisions/DECISION_ID/retry \
+  -H 'Content-Type: application/json' \
+  -d '{"outcome": "deny refund", "actor": "manager", "retry_token": "grt_...", "user_id": "u1"}'
+
+curl 'localhost:8080/v1/decisions/DECISION_ID/audit?user_id=u1'
+curl 'localhost:8080/v1/facts?about=order+1042&known_at=1796083200&user_id=u1'
 ```
 
 **Safe by default.** The server refuses to serve unauthenticated unless you opt in as

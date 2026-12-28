@@ -390,10 +390,24 @@ class JournalingStore(MemoryStore):
             raise
 
     def delete(self, memory_id: str) -> bool:
-        if self.inner.get(memory_id) is None:
+        if self.inner.get(memory_id) is None and self.inner.get_retired(memory_id) is None:
             return False
         self.journal.append({"op": "delete", "id": memory_id})
         return self.inner.delete(memory_id)
+
+    @property
+    def keeps_history(self) -> bool:  # type: ignore[override]
+        return self.inner.keeps_history
+
+    def retire(self, memory_id: str, *, at: float) -> bool:
+        if not self.inner.keeps_history:
+            return self.delete(memory_id)
+        if self.inner.get(memory_id) is None:
+            return False
+        # A delete line with one extra field, not a new op: releases that do not
+        # know the field still replay the journal, as a plain delete.
+        self.journal.append({"op": "delete", "id": memory_id, "removed_at": at})
+        return self.inner.retire(memory_id, at=at)
 
     def add_edge(self, edge: MemoryEdge) -> MemoryEdge:
         self.journal.append(
@@ -432,6 +446,12 @@ class JournalingStore(MemoryStore):
     def get(self, memory_id: str) -> MemoryRecord | None:
         return self.inner.get(memory_id)
 
+    def get_retired(self, memory_id: str) -> MemoryRecord | None:
+        return self.inner.get_retired(memory_id)
+
+    def list_retired(self, **kwargs) -> list[MemoryRecord]:
+        return self.inner.list_retired(**kwargs)
+
     def search(self, query_embedding, **kwargs):
         return self.inner.search(query_embedding, **kwargs)
 
@@ -465,13 +485,12 @@ class JournalingStore(MemoryStore):
 def snapshot_hash(memory: Any) -> str:
     """Canonical hash of the store's memory state.
 
-    Covers content, ids, scope, timestamps, parents, operators, metadata, and
-    edges. Excludes embeddings (model-version-bound floats) and access
+    Covers content, ids, scope, timestamps, parents, operators, metadata, edges,
+    and removed records kept in history. Excludes embeddings (model-version-bound floats) and access
     statistics (read-side state). Reading the store never changes its hash.
     """
-    records = []
-    for rec in sorted(memory.store.list_by_scope(), key=lambda r: r.id):
-        records.append(
+    def canonical(recs: list[MemoryRecord]) -> list[dict[str, Any]]:
+        return [
             {
                 "id": rec.id,
                 "content": rec.content,
@@ -482,7 +501,10 @@ def snapshot_hash(memory: Any) -> str:
                 "operator": rec.operator,
                 "metadata": rec.metadata,
             }
-        )
+            for rec in sorted(recs, key=lambda r: r.id)
+        ]
+
+    records = canonical(memory.store.list_by_scope())
     edges = []
     for rec in records:
         for edge in memory.store.edges_from(rec["id"]):
@@ -498,9 +520,11 @@ def snapshot_hash(memory: Any) -> str:
                 }
             )
     edges.sort(key=lambda e: e["id"])
-    return hashlib.sha256(
-        _dumps({"records": records, "edges": edges}).encode("utf-8")
-    ).hexdigest()
+    state: dict[str, Any] = {"records": records, "edges": edges}
+    # Left out when empty, so hashes taken before history existed still match.
+    if removed := canonical(memory.store.list_retired()):
+        state["removed"] = removed
+    return hashlib.sha256(_dumps(state).encode("utf-8")).hexdigest()
 
 
 def replay_journal(
@@ -554,7 +578,10 @@ def replay_journal(
                 op["id"], content=content, embedding=vec, metadata=op.get("metadata")
             )
         elif kind == "delete":
-            memory.store.delete(op["id"])
+            if op.get("removed_at") is not None:
+                memory.store.retire(op["id"], at=op["removed_at"])
+            else:
+                memory.store.delete(op["id"])
         elif kind == "add_edge":
             memory.store.add_edge(
                 MemoryEdge(

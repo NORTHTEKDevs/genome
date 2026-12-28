@@ -372,7 +372,10 @@ class Memory:
                             mutated_scope = True
                         continue
                     elif decision.kind == "DELETE" and decision.target_id:
-                        if self.store.delete(decision.target_id):
+                        from genome.memory.temporal import remove_record
+
+                        target = self.store.get(decision.target_id)
+                        if target is not None and remove_record(self, target):
                             mutated_scope = True
                         continue
                     # else: ADD -> fall through to insert
@@ -760,10 +763,21 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         self,
         memory_id: str,
         *,
+        erase: bool = False,
         user_id: str | None = None,
         agent_id: str | None = None,
     ) -> bool:
         """Delete a memory. Returns True if something was deleted.
+
+        A deleted fact disappears from search, timelines and current facts, but
+        `facts_known_at` still shows it for times before the deletion. Deleting an
+        entity does the same to the entity and its facts. Any other memory is
+        deleted outright.
+
+        `erase=True` is the privacy delete: nothing is kept. It also works on a fact
+        or entity that was already deleted. It does not reach copies held elsewhere:
+        the evidence inside decision records, memories the fact came from, or a
+        journal. `reset` erases a whole scope, decisions included.
 
         If `user_id`/`agent_id` are given, the target must match scope; returns
         False without deleting if the record is out-of-scope. Prevents
@@ -774,7 +788,11 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         or the facts a decision cites leaves the decision and its copy of the
         evidence intact.
         """
+        from genome.memory.temporal import remove_record
+
         existing = self.store.get(memory_id)
+        if existing is None and erase:
+            existing = self.store.get_retired(memory_id)
         if existing is None:
             return False
         if user_id is not None and existing.user_id != user_id:
@@ -782,7 +800,7 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         if agent_id is not None and existing.agent_id != agent_id:
             return False
         self._refuse_if_decision(existing, "delete")
-        result = self.store.delete(memory_id)
+        result = remove_record(self, existing, erase=erase)
         if result:
             self._scope_epochs.bump(existing.user_id, existing.agent_id)
         return result
@@ -1393,17 +1411,22 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         user_id: str | None = None,
         agent_id: str | None = None,
     ) -> int:
-        """Delete everything in scope. Returns the count deleted.
+        """Delete everything in scope. Returns the count deleted, history included.
 
         WARNING: if both user_id and agent_id are None, this wipes every tenant.
 
         This is the full erasure call: decision records, and the notes left by
         `admin_delete_decision`, go too, although `update` and `delete` refuse to
-        touch them. A journal, if configured, keeps its history.
+        touch them, and so do deleted facts kept for `facts_known_at`. A journal, if
+        configured, keeps its own lines.
         """
-        records = self.store.list_by_scope(user_id=user_id, agent_id=agent_id)
-        for r in records:
-            self.store.delete(r.id)
+        scope = {"user_id": user_id, "agent_id": agent_id}
+        # The lock keeps a concurrent delete from moving a fact into history after
+        # history was listed.
+        with self._fact_mutation_lock:
+            records = [*self.store.list_by_scope(**scope), *self.store.list_retired(**scope)]
+            for r in records:
+                self.store.delete(r.id)
         if records:
             self._scope_epochs.bump(user_id, agent_id)
             # If caller omitted both filters, this wiped everything --
@@ -1507,6 +1530,13 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
                 else RegexEntityExtractor()
             )
         return persist_entities_for_memory(self, rec, extractor)
+
+    def find_or_create_entity(
+        self, name: str, *, user_id: str | None = None, agent_id: str | None = None
+    ) -> MemoryRecord:
+        """The entity with this name in this scope, created if there is none."""
+        from genome.memory.entities import find_or_create_entity as _fce
+        return _fce(self, name, user_id=user_id, agent_id=agent_id)
 
     def list_entities(
         self,
@@ -1641,12 +1671,17 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         user_id: str | None = None,
         agent_id: str | None = None,
         fact_ids: list[str] | None = None,
+        issue_retry_token: bool = False,
+        retry_token: str | None = None,
     ):
         """Persist an immutable, signed decision and the facts it relied on.
 
         `fact_ids` must name facts in the decision's tenant and on its entity.
         To revise an earlier decision, prefer `retry_decision`. `revises=<id>` makes
         the same checks, with `decided_by` as the actor.
+
+        `issue_retry_token=True` returns a secret in the result's `retry_token`, once.
+        Every retry must then pass it; only its hash is stored.
         """
         from genome.memory.decisions import record_decision as _rd
         return _rd(
@@ -1654,6 +1689,19 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
             entity_id=entity_id, valid_at=valid_at, decided_by=decided_by,
             retry_authority=retry_authority, rationale=rationale, revises=revises,
             user_id=user_id, agent_id=agent_id, fact_ids=fact_ids,
+            issue_retry_token=issue_retry_token, retry_token=retry_token,
+        )
+
+    def list_decisions(
+        self, *, entity_id: str | None = None,
+        user_id: str | None = None, agent_id: str | None = None,
+        limit: int | None = None,
+    ):
+        """Decisions in scope, newest first. Altered ones are listed with
+        `integrity="invalid"` rather than raising."""
+        from genome.memory.decisions import list_decisions as _ld
+        return _ld(
+            self, entity_id=entity_id, user_id=user_id, agent_id=agent_id, limit=limit
         )
 
     def get_decision(
@@ -1677,13 +1725,15 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         )
 
     def may_retry_decision(
-        self, decision_id: str, *, actor: str,
+        self, decision_id: str, *, actor: str, retry_token: str | None = None,
         user_id: str | None = None, agent_id: str | None = None,
     ) -> bool:
-        """True iff `actor` holds retry authority; False outside the scope given."""
+        """True iff `actor` may retry, with `retry_token` if the decision needs one.
+        False outside the scope given."""
         from genome.memory.decisions import may_retry_decision as _mrd
         return _mrd(
-            self, decision_id, actor=actor, user_id=user_id, agent_id=agent_id
+            self, decision_id, actor=actor, retry_token=retry_token,
+            user_id=user_id, agent_id=agent_id,
         )
 
     def admin_delete_decision(
@@ -1709,14 +1759,17 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
 
     def retry_decision(
         self, decision_id: str, outcome: str, *, actor: str,
+        retry_token: str | None = None,
         rationale: str | None = None, valid_at: float | None = None,
         fact_ids: list[str] | None = None,
         user_id: str | None = None, agent_id: str | None = None,
     ):
-        """Record a new decision; original stays intact. Requires retry authority."""
+        """Record a new decision; original stays intact. Requires retry authority, and
+        the decision's `retry_token` if it was recorded with one."""
         from genome.memory.decisions import retry_decision as _rtd
         return _rtd(
-            self, decision_id, outcome, actor=actor, rationale=rationale,
+            self, decision_id, outcome, actor=actor, retry_token=retry_token,
+            rationale=rationale,
             valid_at=valid_at, fact_ids=fact_ids,
             user_id=user_id, agent_id=agent_id,
         )

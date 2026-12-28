@@ -125,6 +125,99 @@ export interface LinkRequest {
   metadata?: Record<string, unknown>;
 }
 
+// ---------- decisions and fact history ----------
+
+export interface Scope {
+  userId?: string;
+  agentId?: string;
+}
+
+export interface RecordDecisionRequest extends Scope {
+  outcome: string;
+  /** The person, company or thing decided on. Needed when `facts` are given. */
+  about?: string;
+  /** Facts relied on, e.g. `{ status: "damaged" }`. Also remembered as true now. */
+  facts?: Record<string, string | number | boolean>;
+  rationale?: string;
+  decidedBy?: string;
+  /** The only name allowed to retry. Cannot be added later. */
+  retryAuthority?: string;
+  /** Also require a secret for every retry; it is returned once, as `retry_token`. */
+  issueRetryToken?: boolean;
+}
+
+export interface RetryDecisionRequest extends Scope {
+  outcome: string;
+  actor: string;
+  /** The secret issued with the original decision, if there was one. */
+  retryToken?: string;
+  facts?: Record<string, string | number | boolean>;
+  rationale?: string;
+}
+
+/** One fact as it stood when a decision was recorded. Times are Unix seconds. */
+export interface DecisionEvidence {
+  fact_id: string;
+  fact_type: string;
+  value: string;
+  valid_from: number;
+  valid_until: number | null;
+  believed_by: string | null;
+  source_memory_id: string | null;
+  confidence: number;
+}
+
+export interface Decision {
+  id: string;
+  outcome: string;
+  decided_at: number;
+  decided_by: string | null;
+  retry_authority: string | null;
+  requires_retry_token: boolean;
+  entity_id: string | null;
+  valid_at: number | null;
+  known_at: number;
+  facts: DecisionEvidence[];
+  rationale: string | null;
+  /** The decision this one retries, if any. */
+  revises: string | null;
+  user_id: string | null;
+  agent_id: string | null;
+  /** "signed", "digest", "unsigned", "unverifiable" or "invalid" (altered). */
+  integrity: string;
+}
+
+export interface RecordedDecision extends Decision {
+  /** Set only here, and only with `issueRetryToken`. It cannot be fetched again. */
+  retry_token: string | null;
+}
+
+export interface DecisionAudit {
+  report_version: number;
+  generated_at: number;
+  decision_id: string;
+  integrity: { status: string; detail: string };
+  decision: Record<string, unknown> | null;
+  changes: Record<string, unknown> | null;
+  agents: Record<string, unknown> | null;
+  revision_chain: Array<Record<string, unknown>>;
+}
+
+export interface Fact extends DecisionEvidence {
+  entity_id: string;
+  recorded_at: number | null;
+}
+
+/** Name the subject with exactly one of `about` or `entityId`. */
+export interface FactsKnownAtRequest extends Scope {
+  about?: string;
+  entityId?: string;
+  /** Unix seconds; default now. */
+  knownAt?: number;
+  /** Only facts true at this time. */
+  validAt?: number;
+}
+
 // ---------- observability ----------
 
 export interface MetricsSnapshot {
@@ -288,15 +381,20 @@ export class Memory {
     });
   }
 
-  /** Delete a memory. Returns true if deleted. */
+  /**
+   * Delete a memory. Returns true if deleted.
+   *
+   * A deleted fact stays visible to `factsKnownAt` for times before the deletion.
+   * `erase: true` keeps nothing, and also works on an already deleted fact.
+   */
   async delete(
     memoryId: string,
-    opts: { userId?: string; agentId?: string } = {},
+    opts: { userId?: string; agentId?: string; erase?: boolean } = {},
   ): Promise<boolean> {
     try {
       await this.request<{ deleted: boolean }>(
         "DELETE", `/v1/memories/${encodeURIComponent(memoryId)}`,
-        { query: { user_id: opts.userId, agent_id: opts.agentId } },
+        { query: { user_id: opts.userId, agent_id: opts.agentId, erase: opts.erase } },
       );
       return true;
     } catch (e) {
@@ -415,6 +513,87 @@ export class Memory {
         },
       },
     );
+  }
+
+  /** Record a decision permanently, with the facts it was based on. */
+  async recordDecision(req: RecordDecisionRequest): Promise<RecordedDecision> {
+    return this.request<RecordedDecision>("POST", "/v1/decisions", {
+      body: {
+        outcome: req.outcome,
+        about: req.about,
+        facts: req.facts,
+        rationale: req.rationale,
+        decided_by: req.decidedBy,
+        retry_authority: req.retryAuthority,
+        issue_retry_token: req.issueRetryToken,
+        user_id: req.userId,
+        agent_id: req.agentId,
+      },
+    });
+  }
+
+  /**
+   * Decide again; the original is kept. Throws `GenomeError` with status 403 when
+   * `actor` or `retryToken` is not the one the original requires.
+   */
+  async retryDecision(decisionId: string, req: RetryDecisionRequest): Promise<Decision> {
+    return this.request<Decision>(
+      "POST", `/v1/decisions/${encodeURIComponent(decisionId)}/retry`,
+      {
+        body: {
+          outcome: req.outcome,
+          actor: req.actor,
+          retry_token: req.retryToken,
+          facts: req.facts,
+          rationale: req.rationale,
+          user_id: req.userId,
+          agent_id: req.agentId,
+        },
+      },
+    );
+  }
+
+  /** Decisions in scope, newest first, optionally about one subject. */
+  async listDecisions(
+    opts: Scope & { about?: string; limit?: number } = {},
+  ): Promise<Decision[]> {
+    return this.request<Decision[]>("GET", "/v1/decisions", {
+      query: {
+        about: opts.about,
+        limit: opts.limit,
+        user_id: opts.userId,
+        agent_id: opts.agentId,
+      },
+    });
+  }
+
+  /** One decision as recorded. Status 409 if the stored record was altered. */
+  async getDecision(decisionId: string, opts: Scope = {}): Promise<Decision> {
+    return this.request<Decision>("GET", `/v1/decisions/${encodeURIComponent(decisionId)}`, {
+      query: { user_id: opts.userId, agent_id: opts.agentId },
+    });
+  }
+
+  /** Explain a decision: evidence, what changed since, disagreements, every retry. */
+  async auditDecision(decisionId: string, opts: Scope = {}): Promise<DecisionAudit> {
+    return this.request<DecisionAudit>(
+      "GET", `/v1/decisions/${encodeURIComponent(decisionId)}/audit`,
+      { query: { user_id: opts.userId, agent_id: opts.agentId } },
+    );
+  }
+
+  /** The facts on file about a subject as of `knownAt`, including ones deleted since. */
+  async factsKnownAt(req: FactsKnownAtRequest): Promise<Fact[]> {
+    return this.request<Fact[]>("GET", "/v1/facts", {
+      query: {
+        about: req.about,
+        entity_id: req.entityId,
+        known_at: req.knownAt,
+        valid_at: req.validAt,
+        user_id: req.userId,
+        agent_id: req.agentId,
+      },
+    });
   }
 
   /** Reset a scope. If both userId and agentId are omitted, pass confirm=true. */

@@ -102,11 +102,11 @@ Memory(
 | `add(text, *, user_id, agent_id, metadata) -> list[MemoryRecord]` | Extract + store one or more atomic memories |
 | `get(memory_id) -> MemoryRecord \| None` | Fetch by id; touches accessed_at |
 | `update(memory_id, *, content, metadata, re_embed) -> MemoryRecord \| None` | Modify in place (re-embeds if content changes) |
-| `delete(memory_id) -> bool` | Delete + cascade edges. True if deleted. `update` and `delete` raise `DecisionProtectedError` for decision records |
+| `delete(memory_id, *, erase=False, user_id, agent_id) -> bool` | Delete + cascade edges. True if deleted. Facts and entities stay in history unless `erase=True`; see [Deleting and erasing](#deleting-and-erasing). `update` and `delete` raise `DecisionProtectedError` for decision records |
 | `search(query, *, user_id, agent_id, limit, filter_parents, exclude_ids, use_cache) -> list[SearchResult]` | Cosine search; parents filtered by default |
 | `count(*, user_id, agent_id) -> int` | Count within scope |
 | `list_all(*, user_id, agent_id) -> list[MemoryRecord]` | Dump all in scope |
-| `reset(*, user_id, agent_id) -> int` | Delete everything in scope, decision records included; returns count. This is the full erasure call; a journal, if configured, keeps its history |
+| `reset(*, user_id, agent_id) -> int` | Delete everything in scope, decision records and fact history included; returns count. This is the full erasure call; a journal, if configured, keeps its history |
 
 ### Synthesis
 
@@ -141,22 +141,65 @@ Relation constants: `SUPERSEDES`, `CONTRADICTS`, `DERIVED_FROM`, `RELATES_TO`, `
 | `invalidate_fact(fact_id, *, at)` | End a fact at `at` (default now). Only ever shortens it: a no-op at or after its current end, `GenomeError` before its start. `at=fact.valid_from` retires it. |
 | `repair_timelines(*, dry_run=True, user_id, agent_id, entity_id, fact_types, exclude_fact_types)` | Fix overlapping windows saved by 1.3.3 and earlier. Returns a `RepairReport`. See below. |
 | `facts_valid_at(entity_id, timestamp, ...)` | Facts true at a **domain** time, using everything the store knows now. |
-| `facts_known_at(entity_id, *, known_at, known_at_seq, valid_at, ...)` | Facts as the store **knew** them at a wall-clock instant or journal sequence. Pass exactly one of `known_at` or `known_at_seq`. Optional `valid_at` filters that reconstructed view to a domain time. |
-| `record_decision(outcome, *, entity_id, valid_at, decided_by, retry_authority, revises, fact_ids, ...)` | Immutable, signed snapshot of a decision and the facts it relied on. `fact_ids` must be facts in the same tenant and about the same entity. `revises=<id>` works like `retry_decision`, with `decided_by` as the actor: same checks, same errors. |
+| `facts_known_at(entity_id, *, known_at, known_at_seq, valid_at, ...)` | Facts as the store **knew** them at a wall-clock instant or journal sequence. Pass exactly one of `known_at` or `known_at_seq`. Optional `valid_at` filters that reconstructed view to a domain time. Facts deleted since are included; erased ones are not. |
+| `record_decision(outcome, *, entity_id, valid_at, decided_by, retry_authority, issue_retry_token, revises, retry_token, fact_ids, ...)` | Immutable, signed snapshot of a decision and the facts it relied on. `fact_ids` must be facts in the same tenant and about the same entity. `revises=<id>` works like `retry_decision`, with `decided_by` as the actor: same checks, same errors. |
 | `get_decision(decision_id, ...)` | Load the original snapshot. Later facts do not change it. Raises `DecisionIntegrityError` if it was altered. |
+| `list_decisions(*, entity_id, user_id, agent_id, limit)` | Decisions in scope, newest first. A retry names its original in `revises`. An altered record is listed with `integrity="invalid"` and none of its contents. |
 | `explain_decision(decision_id, *, revised=False, ...)` | Original evidence, or (`revised=True`) what is now known about the decision's own point in time. The record is unchanged either way. |
-| `retry_decision(decision_id, outcome, *, actor, fact_ids, ...)` | New decision linked to the original. Only `retry_authority` may retry; anyone else gets `RetryAuthorityError`. The recommended way to revise a decision. |
-| `may_retry_decision(decision_id, *, actor, user_id, agent_id) -> bool` | Whether `actor` holds retry authority. False outside the given scope. |
+| `retry_decision(decision_id, outcome, *, actor, retry_token, fact_ids, ...)` | New decision linked to the original. Only `retry_authority` may retry, with the [retry token](#retry-tokens) if there is one; anyone else gets `RetryAuthorityError`. The recommended way to revise a decision. |
+| `may_retry_decision(decision_id, *, actor, retry_token, user_id, agent_id) -> bool` | Whether `actor` may retry, with that token if one is needed. False outside the given scope. |
 | `decision_audit(decision_id, ...) -> dict` | JSON-serializable report: evidence, changes since, each agent's account, revision chain, signature status. |
 | `admin_delete_decision(decision_id, *, reason, deleted_by, ...)` | Delete one decision and leave a signed record of who and why. |
+
+#### Deleting and erasing
+
+| Call | Current queries | `facts_known_at` before the deletion |
+|---|---|---|
+| `delete(fact_id)`, MCP `forget`, `DELETE /v1/memories/{id}`, a DELETE by conflict resolution | gone | still shown |
+| `delete(entity_id)` by any of those | the entity and its facts are gone | still shown |
+| `invalidate_fact(fact_id)` | ended, not deleted | still shown |
+| `delete(id, erase=True)`, MCP `forget(erase=true)`, `DELETE ...?erase=true` | gone | gone |
+| `reset(...)`, MCP `reset_memories`, `DELETE /v1/scope` | everything in the scope is gone, decisions included | gone |
+
+- The deletion time is recorded when you delete, on the same clock as a fact's
+  `recorded_at` and interval history. From that instant on, the fact is unknown.
+- `erase` works on a fact or entity that was already deleted. Erasing an entity also
+  erases facts of it that were deleted earlier.
+- `erase` does not reach copies: the evidence inside decision records (use
+  `admin_delete_decision` or `reset`), the memory a fact was extracted from, or a
+  journal file, which is append-only. `facts_known_at` does not read erased facts back
+  out of a journal, but `replay_journal` can. Destroy the journal if it must go too.
+- Only facts and entities have a history. Any other memory is deleted outright.
+- `repair_timelines` and new facts ignore deleted facts. `decision_audit` lists a
+  cited fact that was deleted with its `removed_at`, or None if it was erased.
+- History is kept in the `retired_memories` table and is not pruned automatically.
+  Facts deleted by 1.3.3 and earlier were not kept.
+
+#### Retry tokens
+
+`retry_authority` is a name, and any caller can claim a name. With
+`issue_retry_token=True` the decision also gets a random secret, returned once as
+`retry_token` on the result of `record_decision`:
+
+- Every retry must pass it, through `retry_decision` or `record_decision(revises=...)`,
+  **and** act as `retry_authority` if one was named. With no name set, the token alone
+  is enough.
+- A retry keeps the same token: the new decision needs it too. It cannot be changed or
+  added later, and a lost token cannot be recovered; record a new decision instead.
+- Only a SHA-256 hash is stored, as `retry_token_hash` in the signed metadata. MCP,
+  HTTP, `decision_audit` and `DecisionRecord` report `requires_retry_token` and never
+  the hash. Code holding the `Memory` object can read it from the raw record.
+- Set a `decision_key` as well. Without one, someone who can write to the database file
+  can remove the hash and recompute the digest.
 
 #### Decisions over MCP
 
 | Tool | Arguments (bold = required) |
 |---|---|
-| `record_decision` | **`outcome`**, `about`, `facts`, `rationale`, `decided_by`, `retry_authority`, `user_id` |
-| `retry_decision` | **`decision_id`**, **`outcome`**, **`actor`**, `facts`, `rationale`, `user_id` |
+| `record_decision` | **`outcome`**, `about`, `facts`, `rationale`, `decided_by`, `retry_authority`, `issue_retry_token`, `user_id` |
+| `retry_decision` | **`decision_id`**, **`outcome`**, **`actor`**, `facts`, `rationale`, `retry_token`, `user_id` |
 | `audit_decision` | **`decision_id`**, `user_id` |
+| `facts_known_at` | **`about`**, `known_at` (ISO date or time, UTC unless it has an offset; empty means now), `user_id` |
 
 `about` names the entity, found or created in the user's scope. `facts` is a flat
 object, recorded on that entity as true from now and believed by `decided_by` (or
@@ -164,12 +207,14 @@ object, recorded on that entity as true from now and believed by `decided_by` (o
 currently known about the entity, not only `facts`. A retry that is given `facts` is
 evaluated at the present time. `audit_decision` returns the `decision_audit` report as
 JSON. Errors come back as text. `user_id` defaults to `"default"`, and another user's
-decision is reported as not found. `user_id` and `actor` are not authenticated.
+decision is reported as not found. `user_id` and `actor` are not authenticated; a
+[retry token](#retry-tokens) is what proves the right to retry.
 
 #### Decision signatures
 
 Set `Memory(decision_key=<bytes>)`, or use a keyed journal, whose key is then used.
-Keep the key outside the database.
+Keep the key outside the database. The MCP and HTTP servers read it from
+`GENOME_DECISION_KEY`.
 
 | `integrity` | Meaning |
 |---|---|
@@ -217,6 +262,7 @@ Returns `ConsolidationResult(user_id, agent_id, kept, pruned, synthesized, befor
 | Method | Description |
 |---|---|
 | `extract_entities(memory_id, *, extractor, llm_call) -> EntityPersistResult` | Extract entities from a memory's content; create MENTIONS edges |
+| `find_or_create_entity(name, *, user_id, agent_id) -> MemoryRecord` | The entity with this name in exactly this scope, created if there is none |
 | `list_entities(*, user_id, agent_id, entity_type) -> list[MemoryRecord]` | List entity records |
 | `memories_mentioning(entity_id) -> list[MemoryRecord]` | Inverse of MENTIONS |
 
@@ -240,7 +286,7 @@ with Memory(storage="m.db") as m:
 
 ## `genome.AsyncMemory`
 
-Same API as `Memory` but every method is a coroutine. Accepts sync OR async `llm_call`. Concurrency-safe via `asyncio.to_thread`.
+Same API as `Memory` but every method is a coroutine, including facts, history, decisions and `repair_timelines`. Accepts sync OR async `llm_call`. Concurrency-safe via `asyncio.to_thread`.
 
 ```python
 async with AsyncMemory(storage="m.db") as m:
@@ -305,6 +351,8 @@ Implement all abstract methods to ship a new backend. See `SQLiteMemoryStore` an
 
 Methods: `add`, `get`, `update`, `delete`, `search`, `list_by_scope`, `count`, `touch`, `close`, `add_edge`, `get_edge`, `delete_edge`, `edges_from`, `edges_to`, `delete_edges_touching`.
 
+Optional, to keep deleted facts in history: set `keeps_history = True` and implement `retire`, `get_retired` and `list_retired`; `delete` must then remove a retired record too. Without them, deleting a fact keeps nothing.
+
 ---
 
 ## `genome.server.app.create_app`
@@ -316,6 +364,8 @@ Environment variables:
 - `GENOME_EMBED_MODEL`: sentence-transformers model name
 - `GENOME_CACHE_SIZE`: response cache LRU capacity
 - `GENOME_API_KEY`: if set, required in `X-API-Key` header
+- `GENOME_DECISION_KEY`: if set, signs decision records. Decisions signed with it
+  cannot be read without it.
 - `GENOME_RECALL_MIN_TRUST`: arms the memory firewall. An integer trust tier
   (`0`=web, `1`=tool, `2`=agent, `3`=user, `4`=system); memories below it are
   held out of `/v1/search` and readable only through `/v1/search/quarantined`.
@@ -328,7 +378,7 @@ REST endpoints:
   an unknown source is a 400 naming the valid ones)
 - `GET /v1/memories/{id}` -- get
 - `PATCH /v1/memories/{id}` -- update
-- `DELETE /v1/memories/{id}` -- delete
+- `DELETE /v1/memories/{id}` -- delete; a fact stays in history unless `?erase=true`
 - `POST /v1/search` -- cosine search
 - `POST /v1/search/quarantined` -- what the trust policy is withholding, so
   quarantine is inspectable rather than indistinguishable from data loss
@@ -336,8 +386,21 @@ REST endpoints:
 - `POST /v1/edges` -- link
 - `DELETE /v1/edges/{id}` -- unlink
 - `GET /v1/memories/{id}/related` -- fetch linked memories
+- `POST /v1/decisions` -- record a decision: `outcome` (required), `about`, `facts`,
+  `rationale`, `decided_by`, `retry_authority`, `issue_retry_token`
+- `POST /v1/decisions/{id}/retry` -- decide again: `outcome` and `actor` (required),
+  `retry_token`, `facts`, `rationale`. `403` without the authority or token
+- `GET /v1/decisions` -- newest first (`?about=&limit=`)
+- `GET /v1/decisions/{id}` -- one decision. `409` if the stored record was altered
+- `GET /v1/decisions/{id}/audit` -- the `decision_audit` report, revision chain included
+- `GET /v1/facts` -- facts on file about `?about=` or `?entity_id=`, as of `known_at`
+  (Unix seconds, default now), optionally only those true at `valid_at`
 - `DELETE /v1/scope` -- reset scope (`?user_id=&agent_id=`)
 - `GET /v1/count` -- count in scope
+
+The decision and fact endpoints take `user_id` and `agent_id` like the others, in the
+body of a POST and the query of a GET. `about` finds only subjects recorded with exactly
+the same pair.
 
 OpenAPI spec at `/docs`.
 

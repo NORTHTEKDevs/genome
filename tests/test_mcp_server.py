@@ -26,13 +26,17 @@ _MODES = ["legacy", "auto"] if _MCP_MAJOR >= 2 else ["legacy"]
 EXPECTED = {
     "remember": {"content", "user_id"},
     "recall": {"query", "limit", "user_id"},
-    "forget": {"query", "user_id", "min_score"},
+    "forget": {"query", "user_id", "min_score", "erase"},
     "reset_memories": {"user_id"},
     "record_decision": {
-        "outcome", "about", "facts", "rationale", "decided_by", "retry_authority", "user_id",
+        "outcome", "about", "facts", "rationale", "decided_by", "retry_authority",
+        "issue_retry_token", "user_id",
     },
-    "retry_decision": {"decision_id", "outcome", "actor", "facts", "rationale", "user_id"},
+    "retry_decision": {
+        "decision_id", "outcome", "actor", "facts", "rationale", "retry_token", "user_id",
+    },
     "audit_decision": {"decision_id", "user_id"},
+    "facts_known_at": {"about", "known_at", "user_id"},
 }
 
 
@@ -63,6 +67,7 @@ def test_destructive_tools_require_their_target():
     assert required["record_decision"] == {"outcome"}
     assert required["retry_decision"] == {"decision_id", "outcome", "actor"}
     assert required["audit_decision"] == {"decision_id"}
+    assert required["facts_known_at"] == {"about"}
 
 
 def test_server_name():

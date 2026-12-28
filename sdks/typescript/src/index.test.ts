@@ -38,6 +38,74 @@ function mockFetch(response: {
   return { fetch: fetchImpl, calls };
 }
 
+// ---------- decisions and fact history ----------
+
+test("recordDecision POSTs snake_case and returns the one-time token", async () => {
+  const { fetch, calls } = mockFetch({ status: 201, body: { id: "dec_1", retry_token: "grt_x" } });
+  const mem = new Memory({ baseUrl: "http://x", fetch });
+  const decision = await mem.recordDecision({
+    outcome: "approve",
+    about: "order 1042",
+    facts: { status: "damaged" },
+    decidedBy: "bot",
+    retryAuthority: "manager",
+    issueRetryToken: true,
+    userId: "alice",
+  });
+  assert.equal(decision.retry_token, "grt_x");
+  assert.equal(calls[0]!.url, "http://x/v1/decisions");
+  assert.deepEqual(JSON.parse(calls[0]!.init.body as string), {
+    outcome: "approve",
+    about: "order 1042",
+    facts: { status: "damaged" },
+    decided_by: "bot",
+    retry_authority: "manager",
+    issue_retry_token: true,
+    user_id: "alice",
+  });
+});
+
+test("retryDecision sends the token in the body, never in the URL", async () => {
+  const { fetch, calls } = mockFetch({ status: 201, body: { id: "dec_2" } });
+  const mem = new Memory({ baseUrl: "http://x", fetch });
+  await mem.retryDecision("dec_1", { outcome: "deny", actor: "manager", retryToken: "grt_x" });
+  assert.equal(calls[0]!.url, "http://x/v1/decisions/dec_1/retry");
+  assert.equal(JSON.parse(calls[0]!.init.body as string).retry_token, "grt_x");
+});
+
+test("a refused retry throws with status 403", async () => {
+  const { fetch } = mockFetch({ status: 403, body: { detail: "wrong retry token" } });
+  const mem = new Memory({ baseUrl: "http://x", fetch });
+  await assert.rejects(
+    mem.retryDecision("dec_1", { outcome: "deny", actor: "eve" }),
+    (e: unknown) => e instanceof GenomeError && e.status === 403,
+  );
+});
+
+test("decision and history reads use the right paths and scope", async () => {
+  const { fetch, calls } = mockFetch({ body: [] });
+  const mem = new Memory({ baseUrl: "http://x", fetch });
+  await mem.listDecisions({ about: "order 1042", limit: 5, userId: "alice" });
+  await mem.getDecision("dec_1", { userId: "alice" });
+  await mem.auditDecision("dec_1", { userId: "alice" });
+  await mem.factsKnownAt({ about: "order 1042", knownAt: 1700000000, userId: "alice" });
+  assert.deepEqual(calls.map((c) => c.url), [
+    "http://x/v1/decisions?about=order+1042&limit=5&user_id=alice",
+    "http://x/v1/decisions/dec_1?user_id=alice",
+    "http://x/v1/decisions/dec_1/audit?user_id=alice",
+    "http://x/v1/facts?about=order+1042&known_at=1700000000&user_id=alice",
+  ]);
+});
+
+test("delete forwards erase only when asked", async () => {
+  const { fetch, calls } = mockFetch({ body: { deleted: true, id: "m" } });
+  const mem = new Memory({ baseUrl: "http://x", fetch });
+  await mem.delete("m");
+  await mem.delete("m", { erase: true });
+  assert.ok(!calls[0]!.url.includes("erase"));
+  assert.ok(calls[1]!.url.endsWith("?erase=true"));
+});
+
 // ---------- constructor ----------
 
 test("Memory requires fetch", () => {

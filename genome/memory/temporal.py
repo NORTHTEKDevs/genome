@@ -12,6 +12,8 @@ value) and support:
 - `current_facts`: return facts that are true right now
 - `facts_known_at`: return the timeline as the store knew it at a recorded
   transaction time or journal sequence, distinct from domain-time validity
+- `remove_record`: take a fact, or an entity with its facts, out of the live store.
+  By default the store keeps them for `facts_known_at`; `erase=True` keeps nothing.
 
 This is the Zep-parity feature. Built on top of the existing entity
 infrastructure (entities are memories with `operator="entity"`), with facts
@@ -20,7 +22,7 @@ stored as memories tagged `operator="entity_fact"`.
 Why store facts as memory records instead of a separate table? So they
 inherit:
 - scope isolation (user_id / agent_id)
-- cascade delete (entity deleted -> facts deleted)
+- cascade delete (`Memory.delete` on an entity removes its facts)
 - embedding + search (query "where did Alice live?" finds relevant facts)
 - parent-filtered retrieval (facts about an entity are parents of its timeline)
 """
@@ -40,6 +42,7 @@ import numpy as np
 from genome.errors import GenomeError, MemoryNotFoundError, ScopeError
 from genome.memory.entities import ENTITY_OPERATOR
 from genome.memory.schema import MemoryRecord
+from genome.memory.store import REMOVED_AT_KEY
 
 FACT_OPERATOR = "entity_fact"
 
@@ -89,7 +92,7 @@ class EntityFact:
             metadata={k: v for k, v in m.items() if k not in {
                 "entity_id", "fact_type", "value", "valid_from", "valid_until",
                 "source_memory_id", "confidence", "believed_by",
-                "recorded_at", "interval_history", COEXISTS_KEY,
+                "recorded_at", "interval_history", COEXISTS_KEY, REMOVED_AT_KEY,
             }},
         )
 
@@ -126,16 +129,60 @@ def _fact_records_for_entity(
     ent = memory.store.get(entity_id)
     if ent is None:
         return []
-    scope_records = memory.store.list_by_scope(
-        user_id=ent.user_id, agent_id=ent.agent_id,
+    facts = _facts_about(
+        ent, memory.store.list_by_scope(user_id=ent.user_id, agent_id=ent.agent_id)
     )
-    facts = [
-        r for r in scope_records
-        if r.operator == FACT_OPERATOR
-        and r.metadata.get("entity_id") == entity_id
-    ]
     facts.sort(key=lambda r: r.metadata.get("valid_from", 0), reverse=True)
     return facts
+
+
+def _facts_about(entity: MemoryRecord, records: list[MemoryRecord]) -> list[MemoryRecord]:
+    return [
+        r for r in records
+        if r.operator == FACT_OPERATOR and r.metadata.get("entity_id") == entity.id
+    ]
+
+
+def _live_and_removed_facts(memory: Any, entity: MemoryRecord) -> list[MemoryRecord]:
+    scope = {"user_id": entity.user_id, "agent_id": entity.agent_id}
+    return _facts_about(
+        entity,
+        [*memory.store.list_by_scope(**scope), *memory.store.list_retired(**scope)],
+    )
+
+
+def remove_record(memory: Any, record: MemoryRecord, *, erase: bool = False) -> bool:
+    """Remove one record; the shared path behind every ordinary delete.
+
+    A fact, or an entity together with its facts, leaves every current query but
+    stays in the store's history, so `facts_known_at` still answers for the time
+    before. Any other record is simply deleted. `erase=True` keeps nothing, and also
+    removes what earlier deletes left in history for that fact or entity.
+    """
+    store = memory.store
+    lock = getattr(memory, "_fact_mutation_lock", None)
+    if lock is not None:
+        lock.acquire()
+    try:
+        # The entity goes last: if this is interrupted, running it again finishes it.
+        doomed = [record]
+        if record.operator == ENTITY_OPERATOR:
+            facts = (
+                _live_and_removed_facts(memory, record) if erase
+                else _fact_records_for_entity(memory, record.id)
+            )
+            doomed = [*facts, record]
+        keep = not erase and record.operator in {ENTITY_OPERATOR, FACT_OPERATOR}
+        removed_at = time.time()
+        removed = False
+        for rec in doomed:
+            removed = (
+                store.retire(rec.id, at=removed_at) if keep else store.delete(rec.id)
+            )
+        return removed
+    finally:
+        if lock is not None:
+            lock.release()
 
 
 def _until_or_inf(valid_until: float | None) -> float:
@@ -199,12 +246,15 @@ def _revise_fact_until(
 def _fact_as_known_at(record: MemoryRecord, known_at: float) -> EntityFact | None:
     """Reconstruct a fact as it stood at transaction time ``known_at``.
 
-    Facts recorded after ``known_at`` are omitted. Interval revisions after
+    Facts recorded after ``known_at``, or removed at or before it, are omitted. Interval revisions after
     ``known_at`` are rolled back via interval_history. Legacy facts without
     history keep their current window (the pre-upgrade limitation).
     """
     recorded = record.metadata.get("recorded_at", record.created_at)
     if float(recorded) > known_at:
+        return None
+    removed_at = record.metadata.get(REMOVED_AT_KEY)
+    if removed_at is not None and float(removed_at) <= known_at:
         return None
     history = record.metadata.get("interval_history")
     valid_until = record.metadata.get("valid_until")
@@ -351,6 +401,10 @@ def record_fact(
         fact_lock.acquire()
     new_valid_until: float | None = None
     try:
+        # Checked again under the lock: a concurrent delete of the entity would
+        # otherwise leave this fact behind, attached to nothing.
+        if memory.store.get(entity_id) is None:
+            raise MemoryNotFoundError(entity_id)
         incoming_trust = _fact_trust(memory, source_memory_id)
         recorded_at = time.time()
         if invalidate_previous:
@@ -631,6 +685,11 @@ def facts_known_at(
     Otherwise reconstruction uses each fact's ``recorded_at`` and
     ``interval_history``. Legacy facts written before those fields existed
     remain readable; without history their current window is used.
+
+    Facts and entities removed by an ordinary ``Memory.delete`` are included for
+    knowledge times before the removal, with or without a journal. Erased ones
+    (``delete(erase=True)``, ``reset``) are not, even when a journal still holds
+    them. Facts removed before the store kept history can only come from a journal.
     """
     if (known_at is None) == (known_at_seq is None):
         raise ValueError("pass exactly one of known_at or known_at_seq")
@@ -649,16 +708,26 @@ def facts_known_at(
         replayed = _replay_known_store(memory, int(replay_seq))
         try:
             if valid_at is None:
-                return entity_timeline(
+                facts = entity_timeline(
                     replayed, entity_id, user_id=user_id, agent_id=agent_id
                 )
-            return facts_valid_at(
-                replayed, entity_id, valid_at, user_id=user_id, agent_id=agent_id
-            )
+            else:
+                facts = facts_valid_at(
+                    replayed, entity_id, valid_at, user_id=user_id, agent_id=agent_id
+                )
         finally:
             replayed.close()
+        store = memory.store
+        if not store.keeps_history:
+            return facts
+        # The journal is append-only, so it still holds what was erased. A fact in
+        # neither the live store nor its history was erased, and stays gone here.
+        return [
+            f for f in facts
+            if store.get(f.id) is not None or store.get_retired(f.id) is not None
+        ]
 
-    ent = memory.store.get(entity_id)
+    ent = memory.store.get(entity_id) or memory.store.get_retired(entity_id)
     if ent is None:
         return []
     if user_id is not None and ent.user_id != user_id:
@@ -666,8 +735,7 @@ def facts_known_at(
     if agent_id is not None and ent.agent_id != agent_id:
         return []
     timeline = _timeline_from_records(
-        _fact_records_for_entity(memory, entity_id),
-        known_at=float(known_at),
+        _live_and_removed_facts(memory, ent), known_at=float(known_at)
     )
     if valid_at is None:
         return timeline
@@ -734,6 +802,7 @@ __all__ = [
     "facts_known_at",
     "current_journal_seq",
     "merge_entity_facts",
+    "remove_record",
 ]
 
 

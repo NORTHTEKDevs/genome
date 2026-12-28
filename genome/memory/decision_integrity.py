@@ -31,6 +31,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -114,6 +115,12 @@ def _keys(memory: Any) -> list[bytes]:
     journal = getattr(getattr(memory, "store", None), "journal", None)
     candidates = (getattr(memory, "_decision_key", None), getattr(journal, "_key", None))
     return [key for key in candidates if key]
+
+
+def decision_key_from_env() -> bytes | None:
+    """The signing key in GENOME_DECISION_KEY, for the MCP and HTTP servers."""
+    value = os.environ.get("GENOME_DECISION_KEY")
+    return os.fsencode(value) if value else None
 
 
 def new_signed_record(
@@ -202,6 +209,7 @@ __all__ = [
     "DecisionIntegrity",
     "DecisionIntegrityError",
     "check_integrity",
+    "decision_key_from_env",
     "new_signed_record",
     "require_integrity",
 ]

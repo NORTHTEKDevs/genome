@@ -67,11 +67,12 @@ POSTGRES_DSN = os.environ.get("POSTGRES_DSN", "")
 
 
 def _drop_tables(dsn: str) -> None:
-    """Clean slate: drop memories + edges so the next test can pick its own dim."""
+    """Clean slate: drop every table so the next test can pick its own dim."""
     import psycopg
     with psycopg.connect(dsn, autocommit=True) as conn, conn.cursor() as cur:
         cur.execute("DROP TABLE IF EXISTS edges CASCADE")
         cur.execute("DROP TABLE IF EXISTS memories CASCADE")
+        cur.execute("DROP TABLE IF EXISTS retired_memories CASCADE")
 
 
 @pytest.fixture
@@ -100,6 +101,39 @@ def test_integration_add_and_get(clean_pg):
         assert back.content == "hello pg"
         np.testing.assert_allclose(back.embedding, rec.embedding, atol=1e-4)
         store.delete(rec.id)
+    finally:
+        store.close()
+
+
+@pytest.mark.skipif(not POSTGRES_DSN, reason="POSTGRES_DSN not set")
+def test_integration_retire_keeps_a_record_until_it_is_deleted(clean_pg):
+    from genome.memory.graph import MemoryEdge
+    from genome.memory.schema import MemoryRecord
+
+    store = PostgresMemoryStore(dsn=POSTGRES_DSN, embedding_dim=4)
+    try:
+        kept, other = (
+            MemoryRecord(
+                content=text, embedding=np.ones(4, dtype=np.float32),
+                user_id="u1", operator="entity_fact", metadata={"value": text},
+            )
+            for text in ("Oslo", "Rome")
+        )
+        store.add(kept)
+        store.add(other)
+        store.add_edge(MemoryEdge(from_id=kept.id, to_id=other.id, relation="r"))
+        assert store.retire(kept.id, at=123.5)
+        assert store.retire(kept.id, at=200.0) is False
+        assert store.get(kept.id) is None and store.count() == 1
+        assert store.edges_to(other.id) == []
+        assert [r.id for r in store.search(kept.embedding)] == [other.id]
+        retired = store.get_retired(kept.id)
+        assert retired.metadata == {"value": "Oslo", "_removed_at": 123.5}
+        assert (retired.user_id, retired.created_at) == ("u1", kept.created_at)
+        assert [r.id for r in store.list_retired(user_id="u1")] == [kept.id]
+        assert store.list_retired(user_id="u2") == []
+        assert store.delete(kept.id) and store.get_retired(kept.id) is None
+        assert store.delete(kept.id) is False
     finally:
         store.close()
 
