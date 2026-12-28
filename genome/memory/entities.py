@@ -294,6 +294,45 @@ def persist_entities_for_memory(
     )
 
 
+def find_or_create_entity(
+    memory: Memory,
+    name: str,
+    *,
+    user_id: str | None = None,
+    agent_id: str | None = None,
+) -> MemoryRecord:
+    """The entity with this name in exactly this scope, created if there is none.
+
+    Names compare without case or surrounding space, whatever the entity's type.
+    Scope is matched exactly: ``agent_id=None`` means an entity with no agent.
+    """
+    import numpy as np
+
+    name = name.strip()
+    if not name:
+        raise ValueError("entity name must be a non-empty string")
+    embedding = np.asarray(memory.embed.encode(name), dtype=np.float32)
+    with memory._entity_mutation_lock:
+        matches = [
+            r for r in list_entities(memory, user_id=user_id, agent_id=agent_id)
+            if (r.user_id, r.agent_id) == (user_id, agent_id)
+            and _norm(r.metadata.get("entity_name", r.content)) == _norm(name)
+        ]
+        if matches:
+            return min(matches, key=lambda r: r.created_at)
+        entity = MemoryRecord(
+            content=name,
+            embedding=embedding,
+            user_id=user_id,
+            agent_id=agent_id,
+            operator=ENTITY_OPERATOR,
+            metadata={"entity_type": "OTHER", "entity_name": name},
+        )
+        memory.store.add(entity)
+    memory._scope_epochs.bump(user_id, agent_id)
+    return entity
+
+
 def list_entities(
     memory: Memory,
     *,

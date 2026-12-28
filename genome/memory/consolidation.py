@@ -70,13 +70,14 @@ def _protected_operators() -> frozenset[str]:
     the import graph, and pulling them in at module scope would risk a cycle.
     """
     from genome.agent.memory import CORE_MEMORY_OPERATOR
+    from genome.memory.decisions import PROTECTED_DECISION_OPERATORS
     from genome.memory.entities import ENTITY_OPERATOR
     from genome.memory.raptor import RAPTOR_OPERATOR
     from genome.memory.temporal import FACT_OPERATOR
 
     return frozenset(
         {ENTITY_OPERATOR, FACT_OPERATOR, RAPTOR_OPERATOR, CORE_MEMORY_OPERATOR}
-    )
+    ) | PROTECTED_DECISION_OPERATORS
 
 
 def score_memories(
@@ -117,8 +118,8 @@ def consolidate(
     the information in compressed form.
 
     STRUCTURAL RECORDS ARE NEVER PRUNED. Entity records, temporal entity-facts,
-    RAPTOR summaries, and agent core-memory blocks are knowledge structure, not
-    episodic recall, and the recency/access fitness function is meaningless for
+    RAPTOR summaries, agent core-memory blocks, and decision records are
+    knowledge structure, not episodic recall, and the recency/access fitness function is meaningless for
     them: an entity written once and never "accessed" scores near zero and would
     be deleted first. Before this exclusion existed, combining the temporal
     knowledge graph with consolidation silently destroyed the entity graph and

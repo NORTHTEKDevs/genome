@@ -159,7 +159,8 @@ PATH only while that environment is active, so a client such as Claude Desktop c
 Run `genome-mcp --print-config` and paste what it prints instead: the same block with absolute
 paths. [Details ↓](#use-it-as-an-mcp-server-fully-local-memory-for-any-agent)
 
-Tools the agent gets: **`remember`**, **`recall`**, **`forget`**, **`reset_memories`**.
+Tools the agent gets: **`remember`**, **`recall`**, **`forget`**, **`reset_memories`**,
+**`record_decision`**, **`retry_decision`**, **`audit_decision`**.
 Memories persist locally in `~/.genome/memories.db`. [Full MCP details ↓](#use-it-as-an-mcp-server-fully-local-memory-for-any-agent)
 
 ## GENOME vs Mem0 at a glance
@@ -264,7 +265,19 @@ LLM-ingest memory system cannot do in principle:
   `facts_known_at(entity, known_at=K)` (or `known_at_seq=N`) answers what the
   store showed at recorded instant K, so a later fact does not rewrite an earlier
   decision's evidence. `record_decision()` stores that evidence immutably;
-  `retry_decision()` requires a separate retry-authority grant.
+  `retry_decision()` requires a separate retry-authority grant, as does
+  `record_decision(revises=...)`.
+
+- **Decisions you can audit.** Consolidation, `forget`, `update` and `delete`
+  leave decision records alone, and `decision_audit()` reports the original
+  evidence, what has changed since, each agent's account, and every retry. Pass a
+  key to sign them; without one, a deliberate rewrite of the database file is not
+  detectable. `reset(user_id=...)` erases a user completely, decisions included.
+  Agents get the same features [over MCP](#decisions-over-mcp).
+
+  ```python
+  m = Memory(storage="mem.db", decision_key=os.environb[b"GENOME_DECISION_KEY"])
+  ```
 
 - **A neutral benchmark harness** (`benchmarks/neutral/`): run GENOME, Mem0, and a
   full-context baseline through the same responder, judge, and embedder, with a
@@ -377,8 +390,31 @@ Settings > Developer > Edit Config) and restart the app.
 
 Tools the agent gets: **`remember`** (store a fact/preference, local + 0 LLM), **`recall`**
 (semantic search), **`forget`** (delete the memory matching a query), **`reset_memories`**
-(clear a user's memories). Memories persist in `~/.genome/memories.db` (override with the
+(erase everything stored for a user, decisions included), and
+[three decision tools](#decisions-over-mcp).
+Memories persist in `~/.genome/memories.db` (override with the
 `GENOME_MCP_DB` env var). Run standalone with `genome-mcp` or `python -m genome.mcp.server`.
+
+### Decisions over MCP
+
+| Tool | What it does |
+|---|---|
+| `record_decision(outcome, about, facts, rationale, decided_by, retry_authority)` | Save a decision and the facts behind it. Only `outcome` is required. Returns a `decision_id`. |
+| `retry_decision(decision_id, outcome, actor, facts, rationale)` | Decide again. Only the decision's `retry_authority` may; the original is kept. |
+| `audit_decision(decision_id)` | Explain it: a JSON report with the original evidence, what has changed since, who disagrees, and every retry. |
+
+```text
+record_decision(outcome="approve refund", about="order 1042", facts={"status": "damaged"},
+                decided_by="support-bot", retry_authority="manager")
+retry_decision(decision_id="dec_...", outcome="deny refund", actor="manager",
+               facts={"status": "used"})
+audit_decision(decision_id="dec_...")
+```
+
+Each also takes `user_id` and never sees another user's decisions. `recall` shows the
+`decision_id` of any decision it finds. `forget` will not delete a decision;
+`reset_memories` erases a user completely. The names in `actor` and `user_id` are taken at
+the client's word, so these checks guard against mistakes, not against a hostile client.
 
 ## Run it as an HTTP API
 
@@ -483,6 +519,10 @@ answer_belief_context(mem, "List every city Jordan has lived in.", user_id="u") 
 ```
 
 `facts_valid_at` answers domain time with current knowledge. `facts_known_at` answers what the store showed at a recorded instant or journal sequence, which is the view a past decision actually used.
+
+Upgrading a store that recorded late facts with 1.3.3 or earlier? Run `genome-repair memories.db`
+to see any overlapping fact windows, then add `--apply` to fix them
+([details](./docs/api_reference.md#repairing-old-timelines)).
 
 On the TempBelief benchmark it answers as-of queries at **0.870** vs Mem0's 0.676, with the
 knowledge graph audited at 0.97 precision / 0.96 recall. **Caveat:** TempBelief is synthetic

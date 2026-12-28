@@ -18,9 +18,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   beliefs it relied on. Later facts do not rewrite that snapshot; a revised
   explanation can still be produced from current facts. Retry authority is a
   separate grant and is not inferred from any agent's belief.
+- **Decision records are signed.** With a key (`Memory(decision_key=...)`, or the
+  journal's key) the signature is an HMAC-SHA256 over the record's id, tenant,
+  text and metadata, so an edit made directly in the database file is detected,
+  including one that recomputes `snapshot_hash`, strips the signature, or moves
+  the record to another tenant. `get_decision`, `explain_decision` and
+  `retry_decision` raise `DecisionIntegrityError` on a mismatch. Without a key it
+  is a plain digest, which detects corruption but not a deliberate rewrite.
+  Decisions saved before signatures existed stay readable and are reported as
+  `unsigned`.
+- **`Memory.admin_delete_decision(id, reason=...)`** is the one way to delete a
+  single decision. It leaves a signed record of who removed it and why.
+- **`Memory.decision_audit(id)`** returns a JSON-serializable report: the original
+  evidence, what has changed about it since, each agent's account and where they
+  conflict, every retry in the revision chain, and signature status.
+- **`Memory.repair_timelines()` and the `genome-repair` command** fix overlapping
+  fact windows saved by 1.3.3 and earlier. Dry run by default. Each change is
+  logged on the fact, in its interval history, and in the journal if there is one.
+  Opening a store never rewrites it. Facts recorded with
+  `invalidate_previous=False` are now marked so the repair skips them; ones saved
+  by earlier releases are not marked, so review the dry run and use
+  `--exclude-fact-type` for multi-valued attributes.
+- `Memory.may_retry_decision(...)`, and `fact_ids` on `retry_decision`.
+- **Decisions over MCP**: `record_decision`, `retry_decision` and
+  `audit_decision`. Evidence is given in plain words (`about="order 1042"`,
+  `facts={"status": "damaged"}`), so no entity or fact ids are needed. Each tool
+  is confined to its `user_id`, and a refused retry saves nothing. `recall` now
+  shows the `decision_id` of any decision it lists.
+- `Memory.record_decision(revises=...)`, which was only on the module function.
+- `genome.memory.entities.find_or_create_entity(memory, name, ...)`.
 
 ### Fixed
 
+- **Decision records could be lost or rewritten** by consolidation, conflict
+  resolution, `Memory.update`/`delete`, and the MCP `forget` tool. All of them now
+  leave decisions alone; `update` and `delete` raise `DecisionProtectedError`
+  (HTTP 409 on the REST server).
+- **Retry authority could be bypassed** with `record_decision(revises=...)`. It
+  now makes the same checks as `retry_decision`, with `decided_by` as the actor:
+  `RetryAuthorityError` unless `decided_by` holds the original's retry authority.
+  The revision keeps the original's tenant, entity and retry authority.
+  `retry_decision` is still the recommended call. `may_retry_decision`
+  accepts `user_id`/`agent_id` and is False outside them.
+- **A decision could cite another tenant's or another entity's facts.** `fact_ids`
+  are now validated, with a clear error for ids that are missing or not facts.
+- **A revised explanation used today's facts** instead of the facts at the time
+  the decision was about. It now reads the decision's own `valid_at`.
+- **A late fact ran past the end of an invalidated window.** It now ends where the
+  invalidated window ended.
+- **`invalidate_fact` could reopen a closed fact or invert its window.** At or
+  after the current end it is a no-op; before the start it raises.
+- **A low-trust fact could overlap a high-trust one** when a trust policy is set.
 - **Late facts split closed intervals.** Recording a fact whose `valid_from`
   lands inside an already closed window now shortens the earlier fact instead
   of leaving two contradictory values valid for the same believer. Different
@@ -30,6 +78,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Resetting a scope is documented as the full erasure call.** `Memory.reset`,
+  `AsyncMemory.reset`, MCP `reset_memories`, `DELETE /v1/scope` and the adapters'
+  `clear()`/`reset()` delete everything in the scope, decision records included,
+  as they always have.
+- The LlamaIndex adapter's `set()` replaces the chat history without deleting
+  decision records, and `get()` no longer returns them as chat messages.
+- With a trust policy, `record_fact` raises `FactTrustError` when a lower-trust
+  fact would start inside a higher-trust one. It used to store both. Record it
+  under its own `believed_by` to keep the dissenting value.
 - The install canary also runs on macOS, Apple Silicon (`macos-latest`) and
   Intel (`macos-15-intel`). On macOS and Linux it makes a second MCP round trip
   that starts the server from `genome-mcp --print-config` with only the system

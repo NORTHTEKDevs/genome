@@ -21,6 +21,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 try:  # mcp >= 2: FastMCP was renamed MCPServer; decorators and run() are unchanged
@@ -33,6 +34,9 @@ except ImportError:  # mcp 1.x
     _MCP2 = False
 
 from genome import Memory, __version__
+from genome.errors import MemoryNotFoundError
+from genome.memory.decisions import DECISION_OPERATOR, PROTECTED_DECISION_OPERATORS
+from genome.memory.entities import find_or_create_entity
 
 
 def _new_server(version: str) -> MCPServer:
@@ -99,6 +103,8 @@ def recall(query: str, limit: int = 5, user_id: str = "default") -> str:
 
     Read-only, fully local semantic search. Call this before answering when the
     user refers to past context, preferences, or previously-shared facts.
+    A recorded decision is listed with its decision_id, for retry_decision and
+    audit_decision.
 
     Args:
         query: What to look for (a question or topic).
@@ -112,7 +118,11 @@ def recall(query: str, limit: int = 5, user_id: str = "default") -> str:
     hits = memory().search(query, user_id=user_id, limit=limit)
     if not hits:
         return f"No relevant memories found for '{query}' (user={user_id})."
-    return "\n".join(f"- {h.content}  (relevance {h.score:.2f})" for h in hits)
+    return "\n".join(
+        f"- {h.content}  (relevance {h.score:.2f}"
+        + (f", decision_id {h.id})" if h.record.operator == DECISION_OPERATOR else ")")
+        for h in hits
+    )
 
 
 @mcp.tool()
@@ -124,6 +134,9 @@ def forget(query: str, user_id: str = "default", min_score: float = 0.5) -> str:
     nothing is deleted and the best candidate is reported so the query can be
     sharpened. Without the floor, any query against a non-empty memory deletes
     its nearest neighbour, however unrelated.
+
+    Decision records are protected. When one is the best match, nothing is
+    deleted; the next-best memory is not deleted in its place.
 
     Args:
         query: Describes the memory to remove.
@@ -145,20 +158,215 @@ def forget(query: str, user_id: str = "default", min_score: float = 0.5) -> str:
             "Sharpen the query so it names that memory, or if this is the one "
             "meant, call forget again with a lower min_score."
         )
+    if top.record.operator in PROTECTED_DECISION_OPERATORS:
+        return (
+            f"Not forgetting: the closest memory to '{query}' is a protected "
+            f"decision record ({top.id}), and nothing else was deleted. If another "
+            "memory was meant, sharpen the query so it names that one."
+        )
     ok = memory().delete(top.id, user_id=user_id)
     return f"Forgot: {top.content}" if ok else f"Could not delete the matched memory ({top.id})."
 
 
 @mcp.tool()
 def reset_memories(user_id: str = "default") -> str:
-    """Delete ALL memories for a user. Destructive and irreversible.
+    """Delete EVERYTHING stored for a user. Destructive and irreversible.
+
+    This is the full erasure: memories, facts and decision records all go,
+    including the decisions that forget refuses to delete.
 
     Args:
         user_id: Namespace to clear (default "default"). This never clears other
             users' namespaces.
     """
     n = memory().reset(user_id=user_id)
-    return f"Cleared {n} memories for user '{user_id}'."
+    return f"Cleared {n} memories for user '{user_id}', including any decision records."
+
+
+def _clean_facts(facts: dict | None) -> dict[str, str]:
+    """Facts as stripped text, refusing blanks before anything is written."""
+    cleaned = {
+        str(name).strip(): (value if isinstance(value, str) else json.dumps(value)).strip()
+        for name, value in (facts or {}).items()
+    }
+    if not all(name and value for name, value in cleaned.items()):
+        raise ValueError("every fact needs a name and a value")
+    return cleaned
+
+
+def _save_facts(entity_id: str, facts: dict[str, str], believer: str | None, user_id: str) -> None:
+    """Record what `believer` holds true now, skipping facts already on file."""
+    known = {
+        (f.fact_type, f.value)
+        for f in memory().current_facts(entity_id, user_id=user_id)
+        if f.believed_by == believer
+    }
+    for name, value in facts.items():
+        if (name, value) not in known:
+            memory().record_fact(entity_id, name, value, believed_by=believer, user_id=user_id)
+
+
+def _decision_summary(decision, heading: str) -> str:
+    evidence = "; ".join(
+        f"{f.fact_type} = {f.value}" + (f" (per {f.believed_by})" if f.believed_by else "")
+        for f in decision.facts
+    )
+    return (
+        f"{heading}: {decision.outcome}\n"
+        f"decision_id: {decision.id}\n"
+        f"evidence: {evidence or 'none recorded'}\n"
+        f"may be retried by: {decision.retry_authority or 'nobody (retry_authority was not set)'}"
+    )
+
+
+def _no_decision(decision_id: str, user_id: str) -> str:
+    return (
+        f"No decision '{decision_id}' found for user '{user_id}'. "
+        "Use recall to look up the decision_id."
+    )
+
+
+@mcp.tool()
+def record_decision(
+    outcome: str,
+    about: str = "",
+    facts: dict[str, str | int | float | bool] | None = None,
+    rationale: str = "",
+    decided_by: str = "",
+    retry_authority: str = "",
+    user_id: str = "default",
+) -> str:
+    """Record a decision permanently, with the facts it was based on.
+
+    Use this when a choice may need explaining later. The record cannot be edited,
+    and later facts do not change its evidence. Only `outcome` is required.
+    Returns the decision_id that retry_decision and audit_decision take.
+
+    Args:
+        outcome: What was decided, e.g. "approve the refund".
+        about: The person, company or thing it concerns, e.g. "order 1042".
+            Everything known about it now is saved as evidence.
+        facts: Facts relied on, e.g. {"status": "damaged"}. Needs `about`. They
+            are also remembered as currently true, according to `decided_by`.
+        rationale: Why, in a sentence.
+        decided_by: Who decided (a person or agent name).
+        retry_authority: The only name allowed to retry this decision. It cannot
+            be added later; leave it empty to make the decision final.
+        user_id: Namespace to store under (default "default").
+    """
+    outcome, about = outcome.strip(), about.strip()
+    if not outcome:
+        return "Nothing recorded: `outcome` was empty."
+    try:
+        evidence = _clean_facts(facts)
+        if evidence and not about:
+            return "Nothing recorded: `facts` needs `about`, the thing the facts describe."
+        entity_id = None
+        if about:
+            entity_id = find_or_create_entity(memory(), about, user_id=user_id).id
+            _save_facts(entity_id, evidence, decided_by.strip() or None, user_id)
+        decision = memory().record_decision(
+            outcome,
+            entity_id=entity_id,
+            rationale=rationale.strip() or None,
+            decided_by=decided_by.strip() or None,
+            retry_authority=retry_authority.strip() or None,
+            user_id=user_id,
+        )
+    except ValueError as exc:  # GenomeError is a ValueError
+        return f"Decision not recorded: {exc}"
+    return _decision_summary(decision, "Decision recorded")
+
+
+@mcp.tool()
+def retry_decision(
+    decision_id: str,
+    outcome: str,
+    actor: str,
+    facts: dict[str, str | int | float | bool] | None = None,
+    rationale: str = "",
+    user_id: str = "default",
+) -> str:
+    """Decide again. Records a new decision linked to the original, which is kept.
+
+    Refused unless `actor` is the original's `retry_authority`. Never pass a name
+    you are not acting for in order to get past a refusal.
+
+    Args:
+        decision_id: The decision to retry, from record_decision or recall.
+        outcome: The new decision.
+        actor: Who is retrying (a person or agent name).
+        facts: New facts relied on, e.g. {"status": "repaired"}. Only for a
+            decision recorded with `about`.
+        rationale: Why the decision is being made again.
+        user_id: Namespace the decision belongs to (default "default").
+    """
+    decision_id, outcome, actor = decision_id.strip(), outcome.strip(), actor.strip()
+    if not (decision_id and outcome and actor):
+        return "Nothing recorded: `decision_id`, `outcome` and `actor` are all required."
+    try:
+        evidence = _clean_facts(facts)
+        original = memory().get_decision(decision_id, user_id=user_id)
+        if original is None:
+            return _no_decision(decision_id, user_id)
+        # Before saving facts, so a refused retry changes nothing.
+        if not memory().may_retry_decision(decision_id, actor=actor, user_id=user_id):
+            return (
+                f"Retry refused: '{actor}' does not have retry authority for decision "
+                f"{decision_id}. Nothing was changed."
+            )
+        if original.entity_id is None:
+            if evidence:
+                return (
+                    "Nothing recorded: the original decision has no `about`, so `facts` "
+                    "cannot be attached. Put them in `rationale` instead."
+                )
+        elif memory().store.get(original.entity_id) is None:
+            return (
+                "Nothing recorded: what this decision was about has been deleted from "
+                "memory, so it can no longer be retried. Record a new decision instead."
+            )
+        else:
+            _save_facts(original.entity_id, evidence, actor, user_id)
+        decision = memory().retry_decision(
+            decision_id,
+            outcome,
+            actor=actor,
+            rationale=rationale.strip() or None,
+            # New facts hold from now, so a decision that cites them is about now,
+            # even if the original was about an earlier time.
+            valid_at=time.time() if evidence else None,
+            user_id=user_id,
+        )
+    except ValueError as exc:
+        return f"Decision not retried: {exc}"
+    return _decision_summary(decision, f"Retry of {decision_id} recorded")
+
+
+@mcp.tool()
+def audit_decision(decision_id: str, user_id: str = "default") -> str:
+    """Explain a decision: why it was made, and what has changed since. Read-only.
+
+    Returns a JSON report: `decision` (outcome, rationale and original evidence),
+    `changes` (how that evidence reads with what is known now), `agents` (who
+    believed what, and where they disagree), `revision_chain` (every retry) and
+    `integrity` (whether the record still matches its signature). Times are Unix
+    seconds.
+
+    Args:
+        decision_id: The decision to explain, from record_decision or recall.
+        user_id: Namespace the decision belongs to (default "default").
+    """
+    decision_id = decision_id.strip()
+    if not decision_id:
+        return "Provide the `decision_id` to audit."
+    try:
+        report = memory().decision_audit(decision_id, user_id=user_id)
+    except MemoryNotFoundError:
+        return _no_decision(decision_id, user_id)
+    except ValueError as exc:
+        return f"Could not audit: {exc}"
+    return json.dumps(report, indent=2, ensure_ascii=False)
 
 
 def _uv_cache_env() -> str | None:

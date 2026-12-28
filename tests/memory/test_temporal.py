@@ -174,8 +174,8 @@ def test_invalidate_fact_sets_valid_until(mem):
 
 def test_invalidate_fact_custom_time(mem):
     alice = _make_entity(mem, "Alice")
-    fact = record_fact(mem, alice.id, "title", "Engineer")
     t = time.time() - 3600
+    fact = record_fact(mem, alice.id, "title", "Engineer", valid_from=t - 3600)
     updated = invalidate_fact(mem, fact.id, at=t)
     assert updated.valid_until == pytest.approx(t, abs=1e-3)
 

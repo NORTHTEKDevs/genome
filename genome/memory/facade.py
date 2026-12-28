@@ -9,6 +9,7 @@ into a single clean class that mirrors Mem0's API surface.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +86,7 @@ class Memory:
         trust_policy: Any = None,
         journal: Any = None,
         journal_key: bytes | None = None,
+        decision_key: bytes | None = None,
     ) -> None:
         # Store
         if isinstance(storage, MemoryStore):
@@ -106,6 +108,18 @@ class Memory:
                     "carries its own key (Journal(path, key=...))"
                 )
             self.store = JournalingStore(self.store, journal)
+
+        # Signs decision records. Falls back to the journal's key, so a keyed
+        # journal needs no second secret. See genome.memory.decision_integrity.
+        if decision_key is not None:
+            if not isinstance(decision_key, (bytes, bytearray)):
+                raise TypeError(
+                    f"decision_key must be bytes, got {type(decision_key).__name__}"
+                )
+            if not decision_key:
+                raise ValueError("decision_key must not be empty")
+            decision_key = bytes(decision_key)
+        self._decision_key = decision_key
 
         # Memory firewall (opt-in). See genome.firewall: provenance tagging is
         # always available; quarantine and origin-bound authority activate when
@@ -463,6 +477,11 @@ class Memory:
             use_cache=False,
             mode="dense",
         )
+        # Decisions are not facts to be superseded. Offering one would let the
+        # resolver rewrite it, or drop a new fact as a duplicate of an outcome.
+        existing_results = [
+            r for r in existing_results if not self._is_decision(r.record)
+        ]
         existing = [(r.id, r.content) for r in existing_results]
         candidate_ids = {r.id for r in existing_results}
         resolver = ConflictResolver(self._conflict_llm)
@@ -650,6 +669,20 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
                     pass
         return ftype, value, conf
 
+    @staticmethod
+    def _is_decision(record: MemoryRecord) -> bool:
+        from genome.memory.decisions import PROTECTED_DECISION_OPERATORS
+
+        return record.operator in PROTECTED_DECISION_OPERATORS
+
+    def _refuse_if_decision(self, record: MemoryRecord, action: str) -> None:
+        if self._is_decision(record):
+            from genome.memory.decisions import DecisionProtectedError
+
+            raise DecisionProtectedError(
+                f"refusing to {action} protected decision record {record.id}"
+            )
+
     def get(
         self,
         memory_id: str,
@@ -699,15 +732,17 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
 
         If `user_id`/`agent_id` are given, the target must match that scope or
         the update is refused (returns None). Prevents cross-tenant writes.
+
+        Raises DecisionProtectedError for a decision record: those are immutable.
         """
-        if user_id is not None or agent_id is not None:
-            existing = self.store.get(memory_id)
-            if existing is None:
-                return None
-            if user_id is not None and existing.user_id != user_id:
-                return None
-            if agent_id is not None and existing.agent_id != agent_id:
-                return None
+        existing = self.store.get(memory_id)
+        if existing is None:
+            return None
+        if user_id is not None and existing.user_id != user_id:
+            return None
+        if agent_id is not None and existing.agent_id != agent_id:
+            return None
+        self._refuse_if_decision(existing, "update")
         new_embedding: np.ndarray | None = None
         if content is not None and re_embed:
             new_embedding = self.embed.encode(content)
@@ -733,6 +768,11 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         If `user_id`/`agent_id` are given, the target must match scope; returns
         False without deleting if the record is out-of-scope. Prevents
         cross-tenant deletion.
+
+        Raises DecisionProtectedError for a decision record; use
+        `admin_delete_decision` to remove one deliberately. Deleting the entity
+        or the facts a decision cites leaves the decision and its copy of the
+        evidence intact.
         """
         existing = self.store.get(memory_id)
         if existing is None:
@@ -741,6 +781,7 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
             return False
         if agent_id is not None and existing.agent_id != agent_id:
             return False
+        self._refuse_if_decision(existing, "delete")
         result = self.store.delete(memory_id)
         if result:
             self._scope_epochs.bump(existing.user_id, existing.agent_id)
@@ -1347,11 +1388,18 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         return [r for r in records if not self._is_quarantined(r)]
 
     def reset(
-        self, *, user_id: str | None = None, agent_id: str | None = None
+        self,
+        *,
+        user_id: str | None = None,
+        agent_id: str | None = None,
     ) -> int:
-        """Delete all memories in scope. Returns the count deleted.
+        """Delete everything in scope. Returns the count deleted.
 
-        WARNING: if both user_id and agent_id are None, deletes EVERYTHING.
+        WARNING: if both user_id and agent_id are None, this wipes every tenant.
+
+        This is the full erasure call: decision records, and the notes left by
+        `admin_delete_decision`, go too, although `update` and `delete` refuse to
+        touch them. A journal, if configured, keeps its history.
         """
         records = self.store.list_by_scope(user_id=user_id, agent_id=agent_id)
         for r in records:
@@ -1524,7 +1572,11 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         )
 
     def invalidate_fact(self, fact_id: str, *, at: float | None = None):
-        """Mark a fact as no longer true (sets valid_until)."""
+        """Mark a fact as no longer true from `at` (default: now) onward.
+
+        Only ever shortens a fact. Invalidating at or after its current end is a
+        no-op; before its start raises GenomeError.
+        """
         from genome.memory.temporal import invalidate_fact as _if
         return _if(self, fact_id, at=at)
 
@@ -1585,16 +1637,22 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         decided_by: str | None = None,
         retry_authority: str | None = None,
         rationale: str | None = None,
+        revises: str | None = None,
         user_id: str | None = None,
         agent_id: str | None = None,
         fact_ids: list[str] | None = None,
     ):
-        """Persist an immutable decision and the facts it relied on."""
+        """Persist an immutable, signed decision and the facts it relied on.
+
+        `fact_ids` must name facts in the decision's tenant and on its entity.
+        To revise an earlier decision, prefer `retry_decision`. `revises=<id>` makes
+        the same checks, with `decided_by` as the actor.
+        """
         from genome.memory.decisions import record_decision as _rd
         return _rd(
             self, outcome,
             entity_id=entity_id, valid_at=valid_at, decided_by=decided_by,
-            retry_authority=retry_authority, rationale=rationale,
+            retry_authority=retry_authority, rationale=rationale, revises=revises,
             user_id=user_id, agent_id=agent_id, fact_ids=fact_ids,
         )
 
@@ -1602,7 +1660,7 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         self, decision_id: str, *,
         user_id: str | None = None, agent_id: str | None = None,
     ):
-        """Load an immutable decision record."""
+        """Load an immutable decision record, verifying its signature."""
         from genome.memory.decisions import get_decision as _gd
         return _gd(self, decision_id, user_id=user_id, agent_id=agent_id)
 
@@ -1610,23 +1668,78 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         self, decision_id: str, *, revised: bool = False,
         user_id: str | None = None, agent_id: str | None = None,
     ):
-        """Explain a decision from its frozen snapshot, or from current facts."""
+        """Explain a decision from its frozen snapshot, or (`revised=True`) from
+        what is now known about the same point in time."""
         from genome.memory.decisions import explain_decision as _ed
         return _ed(
             self, decision_id, revised=revised,
             user_id=user_id, agent_id=agent_id,
         )
 
+    def may_retry_decision(
+        self, decision_id: str, *, actor: str,
+        user_id: str | None = None, agent_id: str | None = None,
+    ) -> bool:
+        """True iff `actor` holds retry authority; False outside the scope given."""
+        from genome.memory.decisions import may_retry_decision as _mrd
+        return _mrd(
+            self, decision_id, actor=actor, user_id=user_id, agent_id=agent_id
+        )
+
+    def admin_delete_decision(
+        self, decision_id: str, *, reason: str, deleted_by: str | None = None,
+        user_id: str | None = None, agent_id: str | None = None,
+    ):
+        """Delete one decision on purpose, leaving a signed record of who and why."""
+        from genome.memory.decisions import admin_delete_decision as _add
+        return _add(
+            self, decision_id, reason=reason, deleted_by=deleted_by,
+            user_id=user_id, agent_id=agent_id,
+        )
+
+    def decision_audit(
+        self, decision_id: str, *,
+        user_id: str | None = None, agent_id: str | None = None,
+    ) -> dict[str, Any]:
+        """A JSON-serializable report on a decision: its evidence, what has changed
+        since, each agent's account, its revision chain, and signature status.
+        See `genome.memory.decision_audit` for the fields."""
+        from genome.memory.decision_audit import decision_audit as _da
+        return _da(self, decision_id, user_id=user_id, agent_id=agent_id)
+
     def retry_decision(
         self, decision_id: str, outcome: str, *, actor: str,
         rationale: str | None = None, valid_at: float | None = None,
+        fact_ids: list[str] | None = None,
         user_id: str | None = None, agent_id: str | None = None,
     ):
         """Record a new decision; original stays intact. Requires retry authority."""
         from genome.memory.decisions import retry_decision as _rtd
         return _rtd(
             self, decision_id, outcome, actor=actor, rationale=rationale,
-            valid_at=valid_at, user_id=user_id, agent_id=agent_id,
+            valid_at=valid_at, fact_ids=fact_ids,
+            user_id=user_id, agent_id=agent_id,
+        )
+
+    def repair_timelines(
+        self,
+        *,
+        dry_run: bool = True,
+        user_id: str | None = None,
+        agent_id: str | None = None,
+        entity_id: str | None = None,
+        fact_types: Collection[str] | None = None,
+        exclude_fact_types: Collection[str] = (),
+    ):
+        """Fix overlapping same-slot facts stored by earlier releases.
+
+        Never runs on its own. Dry run by default; see `genome.memory.repair`.
+        """
+        from genome.memory.repair import repair_timelines as _rt
+        return _rt(
+            self, dry_run=dry_run, user_id=user_id, agent_id=agent_id,
+            entity_id=entity_id, fact_types=fact_types,
+            exclude_fact_types=exclude_fact_types,
         )
 
     def merge_entity_facts(self, from_entity_id: str, to_entity_id: str) -> int:

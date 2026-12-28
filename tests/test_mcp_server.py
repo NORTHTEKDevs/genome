@@ -28,6 +28,11 @@ EXPECTED = {
     "recall": {"query", "limit", "user_id"},
     "forget": {"query", "user_id", "min_score"},
     "reset_memories": {"user_id"},
+    "record_decision": {
+        "outcome", "about", "facts", "rationale", "decided_by", "retry_authority", "user_id",
+    },
+    "retry_decision": {"decision_id", "outcome", "actor", "facts", "rationale", "user_id"},
+    "audit_decision": {"decision_id", "user_id"},
 }
 
 
@@ -40,7 +45,7 @@ def _schema(tool):
     return getattr(tool, "inputSchema", None) or tool.input_schema
 
 
-def test_exactly_the_four_tools_are_registered():
+def test_exactly_the_expected_tools_are_registered():
     assert {t.name for t in _tools()} == set(EXPECTED)
 
 
@@ -55,6 +60,9 @@ def test_destructive_tools_require_their_target():
     assert required["forget"] == {"query"}
     assert required["remember"] == {"content"}
     assert required["reset_memories"] == set()
+    assert required["record_decision"] == {"outcome"}
+    assert required["retry_decision"] == {"decision_id", "outcome", "actor"}
+    assert required["audit_decision"] == {"decision_id"}
 
 
 def test_server_name():

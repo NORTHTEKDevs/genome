@@ -21,6 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from genome.memory.decisions import DecisionProtectedError
 from genome.memory.facade import Memory
 from genome.memory.schema import MemoryRecord
 
@@ -227,9 +228,12 @@ class AgentMemory:
 
     def archival_delete(self, memory_id: str) -> dict[str, Any]:
         """Delete an archival memory by id."""
-        ok = self.memory.delete(
-            memory_id, user_id=self.user_id, agent_id=self.session_id,
-        )
+        try:
+            ok = self.memory.delete(
+                memory_id, user_id=self.user_id, agent_id=self.session_id,
+            )
+        except DecisionProtectedError as e:
+            return {"ok": False, "error": str(e)}
         return {"ok": ok}
 
     def synthesize_memories(
