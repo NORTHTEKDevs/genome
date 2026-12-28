@@ -16,6 +16,9 @@ import numpy as np
 from genome.memory.graph import MemoryEdge
 from genome.memory.schema import MemoryRecord, SearchResult
 
+#: Metadata key the store sets on a record it moves into history: when it was removed.
+REMOVED_AT_KEY = "_removed_at"
+
 
 class MemoryStore(ABC):
     """Abstract store for MemoryRecords.
@@ -41,7 +44,36 @@ class MemoryStore(ABC):
 
     @abstractmethod
     def delete(self, memory_id: str) -> bool:
-        """Delete a record. Returns True if something was deleted."""
+        """Delete a record for good, from history too. True if something was deleted."""
+
+    # ---- history of removed records ----
+    #
+    # Removed records live apart from the live ones, so no search, listing or count
+    # can return one by forgetting to filter. A store that does not override these
+    # keeps no history: retiring is then an ordinary delete.
+
+    #: True when ``retire`` keeps the record.
+    keeps_history: bool = False
+
+    def retire(self, memory_id: str, *, at: float) -> bool:
+        """Remove a live record but keep it in history, stamped with ``at``.
+
+        Its edges are deleted, as in ``delete``. True if something was removed.
+        """
+        return self.delete(memory_id)
+
+    def get_retired(self, memory_id: str) -> MemoryRecord | None:
+        """Return a removed record by id, or None."""
+        return None
+
+    def list_retired(
+        self,
+        *,
+        user_id: str | None = None,
+        agent_id: str | None = None,
+    ) -> list[MemoryRecord]:
+        """Return the removed records kept in the given scope."""
+        return []
 
     @abstractmethod
     def search(

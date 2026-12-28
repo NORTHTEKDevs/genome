@@ -8,6 +8,8 @@ services:
       GENOME_STORAGE: "postgresql://genome:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD before starting -- do not ship the default weak credential}@postgres:5432/memory"
       GENOME_EMBED_MODEL: "sentence-transformers/all-MiniLM-L6-v2"
       GENOME_CACHE_SIZE: "2048"
+      # Optional: signs decision records. Decisions signed with it need it to be read.
+      GENOME_DECISION_KEY: "${GENOME_DECISION_KEY:-}"
       # Bind all interfaces inside the container so the published port is reachable.
       GENOME_HOST: "0.0.0.0"
       # REQUIRED. The API is destructive (delete/reset) and must be authenticated.

@@ -40,6 +40,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   by earlier releases are not marked, so review the dry run and use
   `--exclude-fact-type` for multi-valued attributes.
 - `Memory.may_retry_decision(...)`, and `fact_ids` on `retry_decision`.
+- **Retry tokens.** `record_decision(..., issue_retry_token=True)` returns a random
+  secret once, in `retry_token`, and every retry of that decision must then present
+  it, so knowing the `retry_authority` name is no longer enough. Retries keep
+  requiring the same token. Only a hash is stored, the decision signature covers it,
+  and no API returns it. Decisions recorded without a token are unchanged.
+- **Deleted facts stay in history without a journal.** After `Memory.delete` on a
+  fact, or on an entity and so its facts, current queries no longer show it, but
+  `facts_known_at` still does for times before the deletion. The records are kept in
+  a separate `retired_memories` table, created when a store is opened.
+- **`Memory.delete(id, erase=True)`** is the privacy delete: it keeps no history, and
+  also erases a fact or entity that was already deleted. HTTP `?erase=true`, MCP
+  `forget(erase=true)`. `reset` erases history too.
+- **Decisions and fact history over HTTP**: `POST /v1/decisions`,
+  `POST /v1/decisions/{id}/retry`, `GET /v1/decisions`, `GET /v1/decisions/{id}`,
+  `GET /v1/decisions/{id}/audit` and `GET /v1/facts`. Same API key, scope and retry
+  checks as the rest of the API; subjects are named in plain words, as over MCP.
+- MCP tool `facts_known_at(about, known_at)`, which lists the facts on file about
+  something, now or at a past moment.
+- `Memory.list_decisions(...)` and `Memory.find_or_create_entity(name, ...)`.
+- `AsyncMemory` gained the fact, history, decision and repair methods of `Memory`.
+- The TypeScript SDK gained `recordDecision`, `retryDecision`, `listDecisions`,
+  `getDecision`, `auditDecision`, `factsKnownAt`, and `erase` on `delete`.
+- `GENOME_DECISION_KEY` signs decision records in the MCP and HTTP servers, which had
+  no way to set a key.
 - **Decisions over MCP**: `record_decision`, `retry_decision` and
   `audit_decision`. Evidence is given in plain words (`about="order 1042"`,
   `facts={"status": "damaged"}`), so no entity or fact ids are needed. Each tool
@@ -78,6 +102,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Deleting an entity now removes its facts.** They used to stay behind: absent from
+  timelines, since the entity was gone, but still returned by search. Facts left by
+  earlier deletes are not touched.
+- `Memory.reset` counts the deleted facts it erases from history in its result.
 - **Resetting a scope is documented as the full erasure call.** `Memory.reset`,
   `AsyncMemory.reset`, MCP `reset_memories`, `DELETE /v1/scope` and the adapters'
   `clear()`/`reset()` delete everything in the scope, decision records included,

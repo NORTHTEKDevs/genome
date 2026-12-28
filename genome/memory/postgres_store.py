@@ -44,7 +44,7 @@ from genome.memory.schema import (
     _now,
     assert_finite_embedding,
 )
-from genome.memory.store import MemoryStore
+from genome.memory.store import REMOVED_AT_KEY, MemoryStore
 
 if TYPE_CHECKING:
     pass
@@ -85,6 +85,22 @@ CREATE INDEX IF NOT EXISTS idx_memories_operator ON memories (user_id, operator)
 CREATE INDEX IF NOT EXISTS idx_memories_embedding_cos
     ON memories USING hnsw (embedding vector_cosine_ops);
 
+-- Records removed by an ordinary delete, kept for knowledge-time queries.
+CREATE TABLE IF NOT EXISTS retired_memories (
+    id TEXT PRIMARY KEY,
+    content TEXT NOT NULL,
+    embedding vector({dim}) NOT NULL,
+    user_id TEXT,
+    agent_id TEXT,
+    created_at DOUBLE PRECISION NOT NULL,
+    accessed_at DOUBLE PRECISION NOT NULL,
+    access_count INTEGER NOT NULL DEFAULT 0,
+    parents JSONB NOT NULL DEFAULT '[]'::jsonb,
+    operator TEXT,
+    metadata JSONB NOT NULL DEFAULT '{{}}'::jsonb
+);
+CREATE INDEX IF NOT EXISTS idx_retired_scope ON retired_memories (user_id, agent_id);
+
 CREATE TABLE IF NOT EXISTS edges (
     id TEXT PRIMARY KEY,
     from_id TEXT NOT NULL,
@@ -98,6 +114,11 @@ CREATE TABLE IF NOT EXISTS edges (
 CREATE INDEX IF NOT EXISTS idx_edges_from ON edges (from_id, relation);
 CREATE INDEX IF NOT EXISTS idx_edges_to ON edges (to_id, relation);
 """
+
+_COLUMNS = (
+    "id, content, embedding, user_id, agent_id, created_at, "
+    "accessed_at, access_count, parents, operator, metadata"
+)
 
 
 class PostgresMemoryStore(MemoryStore):
@@ -113,6 +134,8 @@ class PostgresMemoryStore(MemoryStore):
     autocommit : bool
         If True, every write auto-commits. If False, you must manage transactions.
     """
+
+    keeps_history = True
 
     def __init__(
         self,
@@ -189,7 +212,7 @@ class PostgresMemoryStore(MemoryStore):
                 f"existing memories.embedding column is vector({actual_dim}) "
                 f"but PostgresMemoryStore was constructed with "
                 f"embedding_dim={self.embedding_dim}. "
-                f"To change dims: DROP the memories table (and edges), "
+                f"To change dims: DROP the memories, retired_memories and edges tables, "
                 f"or use a different database. Mixed-dim schemas cannot be "
                 f"reconciled in place."
             )
@@ -304,7 +327,44 @@ class PostgresMemoryStore(MemoryStore):
                 (memory_id, memory_id),
             )
             cur.execute("DELETE FROM memories WHERE id = %s", (memory_id,))
-            return cur.rowcount > 0
+            deleted = cur.rowcount
+            cur.execute("DELETE FROM retired_memories WHERE id = %s", (memory_id,))
+            return deleted + cur.rowcount > 0
+
+    def retire(self, memory_id: str, *, at: float) -> bool:
+        # One transaction even under autocommit: a crash leaves the record either
+        # live or in history, never in both or neither.
+        with self._lock, self._conn.transaction(), self._conn.cursor() as cur:
+            cur.execute(
+                "WITH gone AS (DELETE FROM memories WHERE id = %s RETURNING *) "
+                f"INSERT INTO retired_memories ({_COLUMNS}) SELECT {_COLUMNS} FROM gone",
+                (memory_id,),
+            )
+            if cur.rowcount == 0:
+                return False
+            cur.execute(
+                "UPDATE retired_memories SET metadata = metadata || %s::jsonb WHERE id = %s",
+                (json.dumps({REMOVED_AT_KEY: at}), memory_id),
+            )
+            cur.execute(
+                "DELETE FROM edges WHERE from_id = %s OR to_id = %s", (memory_id, memory_id)
+            )
+            return True
+
+    def get_retired(self, memory_id: str) -> MemoryRecord | None:
+        with self._lock, self._conn.cursor() as cur:
+            cur.execute(
+                f"SELECT {_COLUMNS} FROM retired_memories WHERE id = %s", (memory_id,)
+            )
+            return self._row_to_record(cur.fetchone())
+
+    def list_retired(
+        self,
+        *,
+        user_id: str | None = None,
+        agent_id: str | None = None,
+    ) -> list[MemoryRecord]:
+        return self._list_scope("retired_memories", user_id=user_id, agent_id=agent_id)
 
     def search(
         self,
@@ -370,6 +430,11 @@ class PostgresMemoryStore(MemoryStore):
         user_id: str | None = None,
         agent_id: str | None = None,
     ) -> list[MemoryRecord]:
+        return self._list_scope("memories", user_id=user_id, agent_id=agent_id)
+
+    def _list_scope(
+        self, table: str, *, user_id: str | None, agent_id: str | None
+    ) -> list[MemoryRecord]:
         where_parts: list[str] = []
         params: list[object] = []
         if user_id is not None:
@@ -380,12 +445,7 @@ class PostgresMemoryStore(MemoryStore):
             params.append(agent_id)
         where_sql = " WHERE " + " AND ".join(where_parts) if where_parts else ""
         with self._lock, self._conn.cursor() as cur:
-            cur.execute(
-                "SELECT id, content, embedding, user_id, agent_id, created_at, "
-                "accessed_at, access_count, parents, operator, metadata "
-                f"FROM memories{where_sql}",
-                params,
-            )
+            cur.execute(f"SELECT {_COLUMNS} FROM {table}{where_sql}", params)
             return [r for r in (self._row_to_record(row) for row in cur.fetchall()) if r is not None]
 
     def count(

@@ -11,6 +11,7 @@ Cursor, ...) and the agent gets persistent memory across sessions.
 Storage: `$GENOME_MCP_DB` if set, else `~/.genome/memories.db` (created on first use).
 Run:     `genome-mcp`  (stdio transport)  or  `python -m genome.mcp.server`
 Config:  `genome-mcp --print-config` prints the client config for this install
+Signing: `$GENOME_DECISION_KEY`, if set, signs decision records (HMAC-SHA256)
 """
 # No `from __future__ import annotations` in this module: mcp 1.7-1.13 call
 # issubclass() on every tool parameter's annotation, the strings that import
@@ -22,7 +23,10 @@ import os
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
+
+import numpy as np
 
 try:  # mcp >= 2: FastMCP was renamed MCPServer; decorators and run() are unchanged
     from mcp.server.mcpserver import MCPServer
@@ -35,8 +39,20 @@ except ImportError:  # mcp 1.x
 
 from genome import Memory, __version__
 from genome.errors import MemoryNotFoundError
-from genome.memory.decisions import DECISION_OPERATOR, PROTECTED_DECISION_OPERATORS
-from genome.memory.entities import find_or_create_entity
+from genome.memory.by_name import (
+    facts_known_about,
+    record_decision_about,
+    retry_decision_with_facts,
+)
+from genome.memory.decision_integrity import decision_key_from_env
+from genome.memory.decisions import (
+    DECISION_OPERATOR,
+    PROTECTED_DECISION_OPERATORS,
+    RetryAuthorityError,
+)
+from genome.memory.entities import ENTITY_OPERATOR
+from genome.memory.schema import SearchResult
+from genome.memory.temporal import FACT_OPERATOR
 
 
 def _new_server(version: str) -> MCPServer:
@@ -74,7 +90,7 @@ def memory() -> Memory:
     """Lazily open the persistent local store (local embedder, no network)."""
     global _mem
     if _mem is None:
-        _mem = Memory(storage=_db_path())
+        _mem = Memory(storage=_db_path(), decision_key=decision_key_from_env())
     return _mem
 
 
@@ -125,8 +141,22 @@ def recall(query: str, limit: int = 5, user_id: str = "default") -> str:
     )
 
 
+def _closest_in_history(query: str, user_id: str) -> SearchResult | None:
+    """The best match among facts and subjects that were already forgotten."""
+    q = memory().embed.encode(query)
+    scored = [
+        SearchResult(record=rec, score=float(rec.embedding @ q) / norm)
+        for rec in memory().store.list_retired(user_id=user_id)
+        if rec.embedding.shape == q.shape
+        and (norm := float(np.linalg.norm(rec.embedding) * np.linalg.norm(q)))
+    ]
+    return max(scored, key=lambda hit: hit.score, default=None)
+
+
 @mcp.tool()
-def forget(query: str, user_id: str = "default", min_score: float = 0.5) -> str:
+def forget(
+    query: str, user_id: str = "default", min_score: float = 0.5, erase: bool = False
+) -> str:
     """Delete the single memory most relevant to `query`, if it is relevant enough.
 
     Destructive. Finds the best-matching memory and removes it only when its
@@ -138,19 +168,29 @@ def forget(query: str, user_id: str = "default", min_score: float = 0.5) -> str:
     Decision records are protected. When one is the best match, nothing is
     deleted; the next-best memory is not deleted in its place.
 
+    A forgotten fact no longer shows up in recall, but facts_known_at still knows it
+    was on file before. Forgetting the subject of facts forgets those facts too. For
+    a privacy request use `erase`, or reset_memories to erase the user completely.
+
     Args:
         query: Describes the memory to remove.
         user_id: Namespace to delete from (default "default").
         min_score: Relevance floor (default 0.5). Lower it only when the
             reported candidate is confirmed to be the memory meant.
+        erase: Remove it permanently, keeping no history. Also finds facts that
+            were forgotten earlier. Decision records keep their copy of a fact.
     """
     query = (query or "").strip()
     if not query:
         return "Provide a non-empty `query` describing what to forget."
     hits = memory().search(query, user_id=user_id, limit=1)
-    if not hits:
+    top = hits[0] if hits else None
+    if erase:
+        past = _closest_in_history(query, user_id)
+        if past is not None and (top is None or past.score > top.score):
+            top = past
+    if top is None:
         return f"Nothing to forget: no memory matched '{query}' (user={user_id})."
-    top = hits[0]
     if top.score < min_score:
         return (
             f"Not forgetting: the closest memory to '{query}' scored only "
@@ -164,16 +204,32 @@ def forget(query: str, user_id: str = "default", min_score: float = 0.5) -> str:
             f"decision record ({top.id}), and nothing else was deleted. If another "
             "memory was meant, sharpen the query so it names that one."
         )
-    ok = memory().delete(top.id, user_id=user_id)
-    return f"Forgot: {top.content}" if ok else f"Could not delete the matched memory ({top.id})."
+    facts = 0
+    if top.record.operator == ENTITY_OPERATOR:
+        facts = len(memory().entity_timeline(top.id, user_id=user_id))
+    if not memory().delete(top.id, erase=erase, user_id=user_id):
+        return f"Could not delete the matched memory ({top.id})."
+    reply = f"{'Erased' if erase else 'Forgot'}: {top.content}"
+    if facts:
+        reply += f", with the {facts} fact(s) recorded about it"
+    if erase:
+        left = memory().store.list_retired(user_id=user_id)
+        if any(rec.content == top.content for rec in left):
+            reply += (
+                ". Another record with the same text is still in history; repeat this "
+                "call to erase it too"
+            )
+    elif top.record.operator in {ENTITY_OPERATOR, FACT_OPERATOR}:
+        reply += ". facts_known_at still shows it for earlier times; erase=true removes that too"
+    return reply
 
 
 @mcp.tool()
 def reset_memories(user_id: str = "default") -> str:
     """Delete EVERYTHING stored for a user. Destructive and irreversible.
 
-    This is the full erasure: memories, facts and decision records all go,
-    including the decisions that forget refuses to delete.
+    This is the full erasure: memories, facts, the history of forgotten facts and
+    decision records all go, including the decisions that forget refuses to delete.
 
     Args:
         user_id: Namespace to clear (default "default"). This never clears other
@@ -183,40 +239,27 @@ def reset_memories(user_id: str = "default") -> str:
     return f"Cleared {n} memories for user '{user_id}', including any decision records."
 
 
-def _clean_facts(facts: dict | None) -> dict[str, str]:
-    """Facts as stripped text, refusing blanks before anything is written."""
-    cleaned = {
-        str(name).strip(): (value if isinstance(value, str) else json.dumps(value)).strip()
-        for name, value in (facts or {}).items()
-    }
-    if not all(name and value for name, value in cleaned.items()):
-        raise ValueError("every fact needs a name and a value")
-    return cleaned
-
-
-def _save_facts(entity_id: str, facts: dict[str, str], believer: str | None, user_id: str) -> None:
-    """Record what `believer` holds true now, skipping facts already on file."""
-    known = {
-        (f.fact_type, f.value)
-        for f in memory().current_facts(entity_id, user_id=user_id)
-        if f.believed_by == believer
-    }
-    for name, value in facts.items():
-        if (name, value) not in known:
-            memory().record_fact(entity_id, name, value, believed_by=believer, user_id=user_id)
-
-
 def _decision_summary(decision, heading: str) -> str:
     evidence = "; ".join(
         f"{f.fact_type} = {f.value}" + (f" (per {f.believed_by})" if f.believed_by else "")
         for f in decision.facts
     )
-    return (
+    if decision.requires_retry_token:
+        who = f"{decision.retry_authority or 'anyone'}, with the retry_token"
+    else:
+        who = decision.retry_authority or "nobody (retry_authority was not set)"
+    summary = (
         f"{heading}: {decision.outcome}\n"
         f"decision_id: {decision.id}\n"
         f"evidence: {evidence or 'none recorded'}\n"
-        f"may be retried by: {decision.retry_authority or 'nobody (retry_authority was not set)'}"
+        f"may be retried by: {who}"
     )
+    if decision.retry_token:
+        summary += (
+            f"\nretry_token: {decision.retry_token}\n"
+            "Keep this token: it is shown only once, and every retry needs it."
+        )
+    return summary
 
 
 def _no_decision(decision_id: str, user_id: str) -> str:
@@ -234,6 +277,7 @@ def record_decision(
     rationale: str = "",
     decided_by: str = "",
     retry_authority: str = "",
+    issue_retry_token: bool = False,
     user_id: str = "default",
 ) -> str:
     """Record a decision permanently, with the facts it was based on.
@@ -252,25 +296,21 @@ def record_decision(
         decided_by: Who decided (a person or agent name).
         retry_authority: The only name allowed to retry this decision. It cannot
             be added later; leave it empty to make the decision final.
+        issue_retry_token: Also require a secret for every retry, so that knowing
+            a name is not enough. The secret is returned once. Give it only to
+            whoever may retry.
         user_id: Namespace to store under (default "default").
     """
-    outcome, about = outcome.strip(), about.strip()
-    if not outcome:
-        return "Nothing recorded: `outcome` was empty."
     try:
-        evidence = _clean_facts(facts)
-        if evidence and not about:
-            return "Nothing recorded: `facts` needs `about`, the thing the facts describe."
-        entity_id = None
-        if about:
-            entity_id = find_or_create_entity(memory(), about, user_id=user_id).id
-            _save_facts(entity_id, evidence, decided_by.strip() or None, user_id)
-        decision = memory().record_decision(
+        decision = record_decision_about(
+            memory(),
             outcome,
-            entity_id=entity_id,
-            rationale=rationale.strip() or None,
-            decided_by=decided_by.strip() or None,
-            retry_authority=retry_authority.strip() or None,
+            about=about,
+            facts=facts,
+            rationale=rationale,
+            decided_by=decided_by,
+            retry_authority=retry_authority,
+            issue_retry_token=issue_retry_token,
             user_id=user_id,
         )
     except ValueError as exc:  # GenomeError is a ValueError
@@ -285,12 +325,14 @@ def retry_decision(
     actor: str,
     facts: dict[str, str | int | float | bool] | None = None,
     rationale: str = "",
+    retry_token: str = "",
     user_id: str = "default",
 ) -> str:
     """Decide again. Records a new decision linked to the original, which is kept.
 
-    Refused unless `actor` is the original's `retry_authority`. Never pass a name
-    you are not acting for in order to get past a refusal.
+    Refused unless `actor` is the original's `retry_authority`, and `retry_token` is
+    right if one was issued. Never pass a name you are not acting for in order to get
+    past a refusal.
 
     Args:
         decision_id: The decision to retry, from record_decision or recall.
@@ -299,45 +341,26 @@ def retry_decision(
         facts: New facts relied on, e.g. {"status": "repaired"}. Only for a
             decision recorded with `about`.
         rationale: Why the decision is being made again.
+        retry_token: The secret issued with the original decision, if there was
+            one. The new decision needs the same token.
         user_id: Namespace the decision belongs to (default "default").
     """
-    decision_id, outcome, actor = decision_id.strip(), outcome.strip(), actor.strip()
-    if not (decision_id and outcome and actor):
-        return "Nothing recorded: `decision_id`, `outcome` and `actor` are all required."
+    decision_id = decision_id.strip()
     try:
-        evidence = _clean_facts(facts)
-        original = memory().get_decision(decision_id, user_id=user_id)
-        if original is None:
-            return _no_decision(decision_id, user_id)
-        # Before saving facts, so a refused retry changes nothing.
-        if not memory().may_retry_decision(decision_id, actor=actor, user_id=user_id):
-            return (
-                f"Retry refused: '{actor}' does not have retry authority for decision "
-                f"{decision_id}. Nothing was changed."
-            )
-        if original.entity_id is None:
-            if evidence:
-                return (
-                    "Nothing recorded: the original decision has no `about`, so `facts` "
-                    "cannot be attached. Put them in `rationale` instead."
-                )
-        elif memory().store.get(original.entity_id) is None:
-            return (
-                "Nothing recorded: what this decision was about has been deleted from "
-                "memory, so it can no longer be retried. Record a new decision instead."
-            )
-        else:
-            _save_facts(original.entity_id, evidence, actor, user_id)
-        decision = memory().retry_decision(
+        decision = retry_decision_with_facts(
+            memory(),
             decision_id,
             outcome,
             actor=actor,
-            rationale=rationale.strip() or None,
-            # New facts hold from now, so a decision that cites them is about now,
-            # even if the original was about an earlier time.
-            valid_at=time.time() if evidence else None,
+            facts=facts,
+            rationale=rationale,
+            retry_token=retry_token,
             user_id=user_id,
         )
+    except MemoryNotFoundError:
+        return _no_decision(decision_id, user_id)
+    except RetryAuthorityError as exc:
+        return f"Retry refused, nothing was changed: {exc}"
     except ValueError as exc:
         return f"Decision not retried: {exc}"
     return _decision_summary(decision, f"Retry of {decision_id} recorded")
@@ -367,6 +390,54 @@ def audit_decision(decision_id: str, user_id: str = "default") -> str:
     except ValueError as exc:
         return f"Could not audit: {exc}"
     return json.dumps(report, indent=2, ensure_ascii=False)
+
+
+def _epoch(moment: str) -> float:
+    """Unix seconds from an ISO date or time (UTC unless it says otherwise), or a number."""
+    try:
+        return float(moment)
+    except ValueError:
+        parsed = datetime.fromisoformat(moment)
+    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)).timestamp()
+
+
+def _iso(epoch: float) -> str:
+    try:
+        return datetime.fromtimestamp(epoch, UTC).isoformat(timespec="seconds")
+    except (OverflowError, OSError, ValueError):  # outside the years datetime covers
+        return str(epoch)
+
+
+@mcp.tool()
+def facts_known_at(about: str, known_at: str = "", user_id: str = "default") -> str:
+    """List the facts on file about something, now or as they stood at a past moment.
+
+    Read-only. Answers "what did we know about this at the time?": facts learned
+    later are left out, and facts forgotten since are included.
+
+    Args:
+        about: The person, company or thing, as named in record_decision.
+        known_at: The moment to look back to, e.g. "2026-12-01" or
+            "2026-12-01T15:30:00Z" (UTC if no offset). Empty means now.
+        user_id: Namespace to look in (default "default").
+    """
+    about, known_at = about.strip(), known_at.strip()
+    if not about:
+        return "Provide `about`, the thing to list facts for."
+    try:
+        moment = _epoch(known_at) if known_at else time.time()
+        facts = facts_known_about(memory(), about, known_at=moment, user_id=user_id)
+    except ValueError as exc:
+        return f"Could not look that up: {exc}"
+    if not facts:
+        return f"No facts were on file about '{about}' at {_iso(moment)} (user={user_id})."
+    return "\n".join(
+        f"- {f.fact_type} = {f.value}"
+        + (f" (per {f.believed_by})" if f.believed_by else "")
+        + f", true from {_iso(f.valid_from)}"
+        + (f" until {_iso(f.valid_until)}" if f.valid_until is not None else "")
+        for f in facts
+    )
 
 
 def _uv_cache_env() -> str | None:
@@ -442,6 +513,13 @@ def main(argv: list[str] | None = None) -> None:
     args, unknown = parser.parse_known_args(argv)
     if args.print_config:
         print(json.dumps(client_config(), indent=2))
+        if os.environ.get("GENOME_DECISION_KEY"):
+            # Not printed into the config, which people paste into chats and issues.
+            print(
+                "genome-mcp: GENOME_DECISION_KEY is set here but left out of the config; "
+                "add it to `env` yourself, or decisions it signed cannot be read",
+                file=sys.stderr,
+            )
         return
     if unknown:
         print(f"genome-mcp: ignoring unknown arguments: {' '.join(unknown)}", file=sys.stderr)

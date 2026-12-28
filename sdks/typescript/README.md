@@ -81,6 +81,26 @@ await mem.link({
 // Enforce tenant isolation on reads
 await mem.get("mem_xyz", { userId: "alice" }); // 404 if it's actually bob's
 
+// Decisions: what was decided, on what evidence, and who may decide again
+const decision = await mem.recordDecision({
+  outcome: "approve refund",
+  about: "order 1042",
+  facts: { status: "damaged" },
+  retryAuthority: "manager",
+  issueRetryToken: true, // every retry then needs decision.retry_token, returned only here
+  userId: "alice",
+});
+await mem.retryDecision(decision.id, {
+  outcome: "deny refund",
+  actor: "manager",
+  retryToken: decision.retry_token!,
+  userId: "alice",
+});
+const audit = await mem.auditDecision(decision.id, { userId: "alice" });
+
+// What was on file about the order at that moment, including facts deleted since
+await mem.factsKnownAt({ about: "order 1042", knownAt: decision.known_at, userId: "alice" });
+
 // Memory firewall: tag where content came from, and see what is being withheld.
 // Requires the server to be armed with GENOME_RECALL_MIN_TRUST.
 await mem.add({ text: scrapedPage, userId: "alice", provenance: "web" });
@@ -104,13 +124,19 @@ All methods are async. Full type definitions ship with the package.
 | `mem.add({ text, userId?, agentId?, metadata?, provenance? })` | `POST /v1/memories` |
 | `mem.get(id, { userId?, agentId? })` | `GET /v1/memories/:id` |
 | `mem.update(id, { content?, metadata?, reEmbed? }, scope?)` | `PATCH /v1/memories/:id` |
-| `mem.delete(id, { userId?, agentId? })` | `DELETE /v1/memories/:id` |
+| `mem.delete(id, { userId?, agentId?, erase? })` | `DELETE /v1/memories/:id` |
 | `mem.search({ query, userId?, agentId?, limit?, filterParents? })` | `POST /v1/search` |
 | `mem.searchQuarantined({ query, userId?, agentId?, limit? })` | `POST /v1/search/quarantined` |
 | `mem.synthesize({ memoryIds, operator?, userId?, ... })` | `POST /v1/synthesize` |
 | `mem.link({ fromId, toId, relation, weight?, metadata? })` | `POST /v1/edges` |
 | `mem.unlink(edgeId)` | `DELETE /v1/edges/:id` |
 | `mem.related(id, { relation?, direction?, userId?, agentId? })` | `GET /v1/memories/:id/related` |
+| `mem.recordDecision({ outcome, about?, facts?, issueRetryToken?, ... })` | `POST /v1/decisions` |
+| `mem.retryDecision(id, { outcome, actor, retryToken?, ... })` | `POST /v1/decisions/:id/retry` |
+| `mem.listDecisions({ about?, limit?, userId?, agentId? })` | `GET /v1/decisions` |
+| `mem.getDecision(id, { userId?, agentId? })` | `GET /v1/decisions/:id` |
+| `mem.auditDecision(id, { userId?, agentId? })` | `GET /v1/decisions/:id/audit` |
+| `mem.factsKnownAt({ about \| entityId, knownAt?, validAt?, ... })` | `GET /v1/facts` |
 | `mem.reset({ userId?, agentId?, confirm? })` | `DELETE /v1/scope` |
 | `mem.count({ userId?, agentId? })` | `GET /v1/count` |
 

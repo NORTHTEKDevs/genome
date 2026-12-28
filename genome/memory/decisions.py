@@ -6,6 +6,11 @@ explanation, but they never rewrite the original record.
 
 Retry authority is a separate grant. An agent's current belief does not confer
 the right to retry, and two agents may keep disagreeing about the outcome.
+A name proves nothing about who is calling, so a decision can also carry a retry
+token: a random secret returned once by ``record_decision(issue_retry_token=True)``
+and required, in addition to any named authority, by every retry. The record holds
+only the token's hash, inside the signed metadata.
+
 ``retry_decision`` is the recommended way to revise a decision;
 ``record_decision(revises=...)`` still works and makes the same checks.
 
@@ -24,7 +29,11 @@ later does not affect it.
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
+import hmac
 import math
+import secrets
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -51,6 +60,8 @@ DECISION_OPERATOR = "decision"
 DECISION_DELETION_OPERATOR = "decision_deletion"
 #: Record types that only the functions in this module may write or remove.
 PROTECTED_DECISION_OPERATORS = frozenset({DECISION_OPERATOR, DECISION_DELETION_OPERATOR})
+#: Metadata key holding the hash of a decision's retry token.
+RETRY_TOKEN_HASH_FIELD = "retry_token_hash"
 
 
 class DecisionProtectedError(GenomeError):
@@ -63,7 +74,7 @@ class DecisionProtectedError(GenomeError):
 
 
 class RetryAuthorityError(GenomeError):
-    """Raised when an actor tries to retry a decision without the grant."""
+    """Raised when an actor tries to retry a decision without the grant or its token."""
 
 
 @dataclass(frozen=True)
@@ -100,6 +111,9 @@ class DecisionRecord:
     agent_id: str | None
     integrity: str = "unsigned"
     """``signed``, ``digest`` or ``unsigned``; see genome.memory.decision_integrity."""
+    requires_retry_token: bool = False
+    retry_token: str | None = dataclasses.field(default=None, repr=False, compare=False)
+    """Set only on the object returned by the call that issued the token."""
 
 
 @dataclass(frozen=True)
@@ -135,6 +149,28 @@ def fact_snapshot(fact: Any) -> FactSnapshot:
         source_memory_id=fact.source_memory_id,
         confidence=fact.confidence,
     )
+
+
+def decision_to_dict(decision: DecisionRecord) -> dict[str, Any]:
+    """A decision as plain data, without the retry token it may be carrying."""
+    fields = dataclasses.asdict(decision)
+    del fields["retry_token"]
+    return fields
+
+
+def public_metadata(record: MemoryRecord) -> dict[str, Any]:
+    """A record's metadata as it may leave the process: no retry token hash."""
+    if record.operator != DECISION_OPERATOR:
+        return record.metadata
+    return {k: v for k, v in record.metadata.items() if k != RETRY_TOKEN_HASH_FIELD}
+
+
+def _token_hash(token: str) -> str:
+    # The token is 256 random bits, so it cannot be guessed from a fast hash the way
+    # a password could; no salt or slow hash is needed.
+    return hashlib.sha256(
+        b"genome-retry-token-v1\n" + token.encode("utf-8", "surrogatepass")
+    ).hexdigest()
 
 
 def _snapshots_from_meta(raw: list[dict[str, Any]]) -> tuple[FactSnapshot, ...]:
@@ -185,6 +221,7 @@ def decode_decision(rec: MemoryRecord, *, integrity: str) -> DecisionRecord:
         user_id=rec.user_id,
         agent_id=rec.agent_id,
         integrity=integrity,
+        requires_retry_token=meta.get(RETRY_TOKEN_HASH_FIELD) is not None,
     )
 
 
@@ -266,6 +303,8 @@ def record_decision(
     user_id: str | None = None,
     agent_id: str | None = None,
     fact_ids: list[str] | None = None,
+    issue_retry_token: bool = False,
+    retry_token: str | None = None,
 ) -> DecisionRecord:
     """Persist an immutable decision and the facts it relied on.
 
@@ -284,20 +323,39 @@ def record_decision(
     original's retry authority. The revision stays in the original's tenant, on
     its entity and under its retry authority, so ``entity_id`` and
     ``retry_authority`` can be omitted and must match the original when given.
+
+    ``issue_retry_token=True`` protects the decision with a secret, returned once in
+    the result's ``retry_token``. Only its hash is stored, so a lost token cannot be
+    recovered. Every retry must then pass it as ``retry_token``, as well as acting as
+    the ``retry_authority`` if one was named; with none named, the token alone is
+    enough. Retries keep requiring the same token.
     """
     if revises is not None:
+        if issue_retry_token:
+            raise ValueError(
+                "issue_retry_token cannot be combined with revises: a revision keeps "
+                "the original's token"
+            )
         return _revise_decision(
             memory, revises, outcome,
-            actor=decided_by, entity_id=entity_id, retry_authority=retry_authority,
+            actor=decided_by, retry_token=retry_token, entity_id=entity_id, retry_authority=retry_authority,
             rationale=rationale, valid_at=valid_at, fact_ids=fact_ids,
             user_id=user_id, agent_id=agent_id,
         )
-    return _write_decision(
+    if retry_token is not None:
+        raise ValueError(
+            "retry_token is for revising a decision; pass issue_retry_token=True to "
+            "have one generated for this decision"
+        )
+    token = f"grt_{secrets.token_urlsafe(32)}" if issue_retry_token else None
+    decision = _write_decision(
         memory, outcome,
         entity_id=entity_id, valid_at=valid_at, decided_by=decided_by,
         retry_authority=retry_authority, rationale=rationale, revises=None,
         user_id=user_id, agent_id=agent_id, fact_ids=fact_ids,
+        token_hash=None if token is None else _token_hash(token),
     )
+    return dataclasses.replace(decision, retry_token=token)
 
 
 def _write_decision(
@@ -313,6 +371,7 @@ def _write_decision(
     user_id: str | None,
     agent_id: str | None,
     fact_ids: list[str] | None,
+    token_hash: str | None,
 ) -> DecisionRecord:
     if not outcome or not str(outcome).strip():
         raise ValueError("outcome must be a non-empty string")
@@ -367,6 +426,8 @@ def _write_decision(
             "uncited_fact_ids": [f.id for f in in_view if f.id not in cited],
             "rationale": rationale,
             "revises": revises,
+            # Absent rather than None, so records without a token are unchanged.
+            **({} if token_hash is None else {RETRY_TOKEN_HASH_FIELD: token_hash}),
         },
     )
     memory.store.add(rec)
@@ -414,8 +475,83 @@ def get_decision(
     return None if rec is None else _verified_decision(memory, rec)
 
 
-def _holds_retry_authority(decision: DecisionRecord, actor: str | None) -> bool:
-    return decision.retry_authority is not None and decision.retry_authority == actor
+def list_decisions(
+    memory: Any,
+    *,
+    entity_id: str | None = None,
+    user_id: str | None = None,
+    agent_id: str | None = None,
+    limit: int | None = None,
+) -> list[DecisionRecord]:
+    """Decisions in scope, newest first; retries name their original in ``revises``.
+
+    Unlike ``get_decision``, a record that fails verification is listed, not raised:
+    check ``integrity``. Its contents cannot be relied on, so it is listed with only
+    its stored text as the outcome; ``decision_audit`` shows the rest.
+    """
+    if limit is not None and limit < 0:
+        raise ValueError(f"limit must be >= 0, got {limit}")
+    decisions = []
+    for rec in memory.store.list_by_scope(user_id=user_id, agent_id=agent_id):
+        if rec.operator != DECISION_OPERATOR:
+            continue
+        if entity_id is not None and rec.metadata.get("entity_id") != entity_id:
+            continue
+        integrity = check_integrity(memory, rec)
+        if integrity.is_readable:
+            decisions.append(decode_decision(rec, integrity=integrity.status))
+            continue
+        decisions.append(DecisionRecord(
+            id=rec.id, outcome=rec.content, decided_at=rec.created_at,
+            decided_by=None, retry_authority=None, entity_id=entity_id, journal_seq=None,
+            known_at=rec.created_at, valid_at=None, facts=(), rationale=None,
+            revises=None, user_id=rec.user_id, agent_id=rec.agent_id,
+            integrity=integrity.status,
+        ))
+    # A retry can share its original's clock tick, so the chain breaks the tie.
+    originals = {d.id: d.revises for d in decisions}
+    decisions.sort(
+        key=lambda d: (d.decided_at, _retries_before(d.id, originals)), reverse=True
+    )
+    return decisions[:limit]
+
+
+def _retries_before(decision_id: str, originals: dict[str, str | None]) -> int:
+    """How many earlier decisions in ``originals`` this one descends from."""
+    seen = {decision_id}
+    current = originals.get(decision_id)
+    # An unsigned record can be edited into a loop, hence ``seen``.
+    while current is not None and current not in seen:
+        seen.add(current)
+        current = originals.get(current)
+    return len(seen) - 1
+
+
+def _check_retry(rec: MemoryRecord, actor: str | None, retry_token: str | None) -> None:
+    """Raise RetryAuthorityError unless this verified record lets ``actor`` retry it."""
+    authority = rec.metadata.get("retry_authority")
+    token_hash = rec.metadata.get(RETRY_TOKEN_HASH_FIELD)
+    # With no authority named, holding the token is the grant; with neither, nobody
+    # may retry.
+    granted = token_hash is not None if authority is None else authority == actor
+    if not granted:
+        raise RetryAuthorityError(
+            f"actor {actor!r} is not authorized to retry decision {rec.id}",
+            hint=(
+                "Retry authority is granted on the decision record and is "
+                "independent of any agent's current belief. record_decision"
+                "(revises=...) takes the actor from decided_by."
+            ),
+        )
+    if token_hash is None:
+        return
+    if not retry_token:
+        raise RetryAuthorityError(
+            f"decision {rec.id} can only be retried with its retry token",
+            hint="Pass the retry_token returned when the decision was recorded.",
+        )
+    if not hmac.compare_digest(_token_hash(retry_token).encode(), str(token_hash).encode()):
+        raise RetryAuthorityError(f"wrong retry token for decision {rec.id}")
 
 
 def may_retry_decision(
@@ -423,18 +559,26 @@ def may_retry_decision(
     decision_id: str,
     *,
     actor: str,
+    retry_token: str | None = None,
     user_id: str | None = None,
     agent_id: str | None = None,
 ) -> bool:
-    """True iff ``actor`` holds retry authority for this decision.
+    """True iff ``actor`` may retry this decision, with ``retry_token`` if it needs one.
 
     Beliefs held by ``actor`` (or anyone else) are ignored. A missing
-    ``retry_authority`` means retry is not granted. Pass ``user_id``/``agent_id``
+    ``retry_authority`` means retry is not granted, unless the decision has a retry
+    token, which is then the grant. Pass ``user_id``/``agent_id``
     to assert the caller's tenant: a decision outside it is never retryable, even
     if the same actor name holds authority there.
     """
-    decision = get_decision(memory, decision_id, user_id=user_id, agent_id=agent_id)
-    return decision is not None and _holds_retry_authority(decision, actor)
+    try:
+        authorize_retry(
+            memory, decision_id,
+            actor=actor, retry_token=retry_token, user_id=user_id, agent_id=agent_id,
+        )
+    except (MemoryNotFoundError, RetryAuthorityError):
+        return False
+    return True
 
 
 def explain_decision(
@@ -487,6 +631,7 @@ def retry_decision(
     outcome: str,
     *,
     actor: str,
+    retry_token: str | None = None,
     rationale: str | None = None,
     valid_at: float | None = None,
     fact_ids: list[str] | None = None,
@@ -496,17 +641,40 @@ def retry_decision(
     """Record a new decision that revises ``decision_id``.
 
     The original record is left intact. Only the stored ``retry_authority``
-    may retry; holding a different belief is not sufficient. The new decision
+    may retry; holding a different belief is not sufficient. A decision recorded with
+    a retry token also needs that ``retry_token``, and so will the new decision, which
     stays in the original's tenant and on its entity. Multi-tenant callers should
     always pass ``user_id``/``agent_id``: a decision outside that scope is treated
     as nonexistent.
     """
     return _revise_decision(
         memory, decision_id, outcome,
-        actor=actor, entity_id=None, retry_authority=None,
+        actor=actor, retry_token=retry_token, entity_id=None, retry_authority=None,
         rationale=rationale, valid_at=valid_at, fact_ids=fact_ids,
         user_id=user_id, agent_id=agent_id,
     )
+
+
+def authorize_retry(
+    memory: Any,
+    decision_id: str,
+    *,
+    actor: str | None,
+    retry_token: str | None,
+    user_id: str | None = None,
+    agent_id: str | None = None,
+) -> DecisionRecord:
+    """The verified original, or an error saying why ``actor`` may not retry it.
+
+    ``retry_decision`` makes this check itself. Call it first only to refuse before
+    doing other writes.
+    """
+    rec = load_decision_record(memory, decision_id, user_id=user_id, agent_id=agent_id)
+    if rec is None:
+        raise MemoryNotFoundError(decision_id)
+    original = _verified_decision(memory, rec)
+    _check_retry(rec, actor, retry_token)
+    return original
 
 
 def _revise_decision(
@@ -515,6 +683,7 @@ def _revise_decision(
     outcome: str,
     *,
     actor: str | None,
+    retry_token: str | None,
     entity_id: str | None,
     retry_authority: str | None,
     rationale: str | None,
@@ -528,20 +697,10 @@ def _revise_decision(
     ``entity_id`` and ``retry_authority`` are the caller's expectations. A value
     that differs from the original is refused rather than silently ignored.
     """
-    original = get_decision(
-        memory, decision_id, user_id=user_id, agent_id=agent_id
+    original = authorize_retry(
+        memory, decision_id,
+        actor=actor, retry_token=retry_token, user_id=user_id, agent_id=agent_id,
     )
-    if original is None:
-        raise MemoryNotFoundError(decision_id)
-    if not _holds_retry_authority(original, actor):
-        raise RetryAuthorityError(
-            f"actor {actor!r} is not authorized to retry decision {decision_id}",
-            hint=(
-                "Retry authority is granted on the decision record and is "
-                "independent of any agent's current belief. record_decision"
-                "(revises=...) takes the actor from decided_by."
-            ),
-        )
     if entity_id is not None and entity_id != original.entity_id:
         raise GenomeError(
             f"decision {decision_id} is about entity {original.entity_id}, not {entity_id}",
@@ -564,6 +723,8 @@ def _revise_decision(
         user_id=original.user_id,
         agent_id=original.agent_id,
         fact_ids=fact_ids,
+        token_hash=None if retry_token is None or not original.requires_retry_token
+        else _token_hash(retry_token),
     )
 
 
@@ -638,9 +799,13 @@ __all__ = [
     "FactSnapshot",
     "RetryAuthorityError",
     "admin_delete_decision",
+    "authorize_retry",
+    "decision_to_dict",
     "explain_decision",
     "get_decision",
+    "list_decisions",
     "may_retry_decision",
+    "public_metadata",
     "record_decision",
     "retry_decision",
 ]

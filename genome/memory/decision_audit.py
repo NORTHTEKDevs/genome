@@ -6,11 +6,13 @@ can go straight to ``json.dumps``. Top-level fields:
 - ``integrity``: whether the record still matches its signature. Unlike
   ``get_decision``, the audit does not raise on an altered record. It reports the
   contents next to an ``invalid`` status, because an auditor needs to see them.
+  A retry token appears only as ``requires_retry_token``; its hash is never shown.
 - ``decision``: the stored decision, with its evidence snapshot in ``facts``.
 - ``changes``: how the evidence reads today at the decision's own point in time
   (``evaluated_at``), compared with the snapshot. ``has_changed`` is True when the
   evidence for that instant differs. A fact that has ended since, but still held at
-  that instant, is listed in ``ended_since`` and does not count.
+  that instant, is listed in ``ended_since`` and does not count. ``deleted`` facts
+  carry ``removed_at``, or None when they were erased.
 - ``agents``: each believer's account in the snapshot and now, plus the fact types
   on which they disagree.
 - ``revision_chain``: the first decision and every retry of it, oldest first
@@ -32,15 +34,18 @@ from genome.memory.decision_integrity import check_integrity
 from genome.memory.decisions import (
     DECISION_DELETION_OPERATOR,
     DECISION_OPERATOR,
+    RETRY_TOKEN_HASH_FIELD,
     DecisionRecord,
     FactSnapshot,
     decision_instant,
+    decision_to_dict,
     decode_decision,
     fact_snapshot,
     load_decision_record,
     snapshot_to_dict,
 )
 from genome.memory.schema import MemoryRecord
+from genome.memory.store import REMOVED_AT_KEY
 from genome.memory.temporal import FACT_OPERATOR, EntityFact, facts_valid_at
 
 
@@ -94,7 +99,9 @@ def _changes(
         then = snapshot_to_dict(snap)
         current = _same_tenant(memory, snap.fact_id, decision)
         if current is None or current.operator != FACT_OPERATOR:
-            deleted.append(then)
+            kept = memory.store.get_retired(snap.fact_id)
+            removed_at = None if kept is None else kept.metadata.get(REMOVED_AT_KEY)
+            deleted.append({**then, "removed_at": removed_at})
             continue
         now_snap = fact_snapshot(EntityFact.from_record(current))
         now = snapshot_to_dict(now_snap)
@@ -226,6 +233,20 @@ def _revision_chain(memory: Any, subject: MemoryRecord) -> list[dict[str, Any]]:
     return chain
 
 
+def _was_authorized(parent: dict[str, Any], revision: dict[str, Any]) -> bool:
+    """Whether a stored revision met its parent's retry conditions.
+
+    A revision carries its parent's token hash only if the token was presented.
+    """
+    authority = parent.get("retry_authority")
+    token_hash = parent.get(RETRY_TOKEN_HASH_FIELD)
+    if authority is None and token_hash is None:
+        return False
+    return (
+        authority is None or authority == revision.get("decided_by")
+    ) and revision.get(RETRY_TOKEN_HASH_FIELD) == token_hash
+
+
 def _chain_entry(
     memory: Any,
     decision_id: str,
@@ -249,11 +270,10 @@ def _chain_entry(
             "decided_at": meta.get("decided_at"),
             "rationale": meta.get("rationale"),
             "retry_authority": meta.get("retry_authority"),
+            "requires_retry_token": meta.get(RETRY_TOKEN_HASH_FIELD) is not None,
             # None when there is no parent record left to check against.
             "retry_was_authorized": (
-                None if parent is None
-                else parent.metadata.get("retry_authority") is not None
-                and parent.metadata["retry_authority"] == meta.get("decided_by")
+                None if parent is None else _was_authorized(parent.metadata, meta)
             ),
             "integrity": asdict(check_integrity(memory, rec)),
         }
@@ -308,7 +328,7 @@ def decision_audit(
         return report
     instant = decision_instant(decision)
     facts_now = _facts_now(memory, decision, instant)
-    report["decision"] = asdict(decision)
+    report["decision"] = decision_to_dict(decision)
     report["changes"] = _changes(memory, rec, decision, facts_now, instant)
     report["agents"] = _agents(decision, facts_now, instant)
     return report

@@ -27,7 +27,7 @@ from genome.memory.schema import (
     _now,
     assert_finite_embedding,
 )
-from genome.memory.store import MemoryStore
+from genome.memory.store import REMOVED_AT_KEY, MemoryStore
 from genome.observability import get_logger
 
 _log = get_logger("memory.sqlite_store")
@@ -51,6 +51,23 @@ CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories (user_id, agent_id);
 CREATE INDEX IF NOT EXISTS idx_memories_created ON memories (user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_memories_accessed ON memories (user_id, accessed_at);
 
+-- Records removed by an ordinary delete, kept for knowledge-time queries.
+CREATE TABLE IF NOT EXISTS retired_memories (
+    id TEXT PRIMARY KEY,
+    content TEXT NOT NULL,
+    embedding BLOB NOT NULL,
+    embedding_dim INTEGER NOT NULL,
+    user_id TEXT,
+    agent_id TEXT,
+    created_at REAL NOT NULL,
+    accessed_at REAL NOT NULL,
+    access_count INTEGER NOT NULL DEFAULT 0,
+    parents TEXT NOT NULL DEFAULT '[]',
+    operator TEXT,
+    metadata TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_retired_scope ON retired_memories (user_id, agent_id);
+
 CREATE TABLE IF NOT EXISTS edges (
     id TEXT PRIMARY KEY,
     from_id TEXT NOT NULL,
@@ -64,6 +81,11 @@ CREATE INDEX IF NOT EXISTS idx_edges_from ON edges (from_id, relation);
 CREATE INDEX IF NOT EXISTS idx_edges_to ON edges (to_id, relation);
 """
 
+_COLUMNS = (
+    "id, content, embedding, embedding_dim, user_id, agent_id, "
+    "created_at, accessed_at, access_count, parents, operator, metadata"
+)
+
 
 class SQLiteMemoryStore(MemoryStore):
     """SQLite implementation of MemoryStore.
@@ -73,6 +95,8 @@ class SQLiteMemoryStore(MemoryStore):
     path : str | Path
         Path to the SQLite file. Use ":memory:" for an in-memory DB (tests).
     """
+
+    keeps_history = True
 
     def __init__(self, path: str | Path = ":memory:") -> None:
         self.path = str(path)
@@ -213,9 +237,54 @@ class SQLiteMemoryStore(MemoryStore):
                 "DELETE FROM edges WHERE from_id = ? OR to_id = ?",
                 (memory_id, memory_id),
             )
-            cur = self._conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+            live = self._conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+            kept = self._conn.execute(
+                "DELETE FROM retired_memories WHERE id = ?", (memory_id,)
+            )
             self._conn.commit()
-        return cur.rowcount > 0
+        return live.rowcount + kept.rowcount > 0
+
+    def retire(self, memory_id: str, *, at: float) -> bool:
+        # `with self._conn` makes the move one transaction: a crash leaves the record
+        # either live or in history, never in both or neither.
+        with self._lock, self._conn:
+            record = _row_to_record(self._conn.execute(
+                "SELECT * FROM memories WHERE id = ?", (memory_id,)
+            ).fetchone())
+            if record is None:
+                return False
+            self._conn.execute(
+                f"INSERT OR REPLACE INTO retired_memories ({_COLUMNS}) "
+                f"SELECT {_COLUMNS} FROM memories WHERE id = ?",
+                (memory_id,),
+            )
+            self._conn.execute(
+                "UPDATE retired_memories SET metadata = ? WHERE id = ?",
+                (json.dumps({**record.metadata, REMOVED_AT_KEY: at}), memory_id),
+            )
+            self._conn.execute(
+                "DELETE FROM edges WHERE from_id = ? OR to_id = ?", (memory_id, memory_id)
+            )
+            self._conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+        return True
+
+    def get_retired(self, memory_id: str) -> MemoryRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM retired_memories WHERE id = ?", (memory_id,)
+            ).fetchone()
+        return _row_to_record(row)
+
+    def list_retired(
+        self,
+        *,
+        user_id: str | None = None,
+        agent_id: str | None = None,
+    ) -> list[MemoryRecord]:
+        rows = self._select_scope(
+            user_id=user_id, agent_id=agent_id, table="retired_memories"
+        )
+        return [r for r in (_row_to_record(row) for row in rows) if r is not None]
 
     def search(
         self,
@@ -357,9 +426,9 @@ class SQLiteMemoryStore(MemoryStore):
     # ---- internal ----
 
     def _select_scope(
-        self, *, user_id: str | None, agent_id: str | None
+        self, *, user_id: str | None, agent_id: str | None, table: str = "memories"
     ) -> list[sqlite3.Row]:
-        sql = "SELECT * FROM memories WHERE 1=1"
+        sql = f"SELECT * FROM {table} WHERE 1=1"
         params: list[object] = []
         if user_id is not None:
             sql += " AND user_id = ?"

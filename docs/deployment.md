@@ -206,6 +206,7 @@ For the vast majority of "I want to try this out today" cases, pick **Railway** 
 ```
 GENOME_STORAGE        SQLite path, ":memory:", or postgresql:// DSN
 GENOME_API_KEY        Required in X-API-Key header (optional but strongly recommended)
+GENOME_DECISION_KEY   Signs decision records; keep it, they cannot be read without it
 GENOME_EMBED_MODEL    sentence-transformers model (default: all-MiniLM-L6-v2)
 GENOME_HOST           Bind address (default: 0.0.0.0 in Docker, 127.0.0.1 locally)
 GENOME_PORT           Port (default: 8080)
