@@ -19,14 +19,17 @@ Signing: `$GENOME_DECISION_KEY`, if set, signs decision records (HMAC-SHA256)
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Annotated
 
 import numpy as np
+from pydantic import Field
 
 try:  # mcp >= 2: FastMCP was renamed MCPServer; decorators and run() are unchanged
     from mcp.server.mcpserver import MCPServer
@@ -39,18 +42,29 @@ except ImportError:  # mcp 1.x
 
 from genome import Memory, __version__
 from genome.errors import MemoryNotFoundError
+from genome.mcp.decision_replies import (
+    INSTRUCTIONS,
+    decisions_listed,
+    explained,
+    no_decision,
+    recall_details,
+    review_prompt,
+    saved_decision,
+)
 from genome.memory.by_name import (
     facts_known_about,
     record_decision_about,
     retry_decision_with_facts,
 )
 from genome.memory.decision_integrity import decision_key_from_env
+from genome.memory.decision_summary import readable_time
 from genome.memory.decisions import (
     DECISION_OPERATOR,
     PROTECTED_DECISION_OPERATORS,
     RetryAuthorityError,
 )
 from genome.memory.entities import ENTITY_OPERATOR
+from genome.memory.retry_control import retry_blocker
 from genome.memory.schema import SearchResult
 from genome.memory.temporal import FACT_OPERATOR
 
@@ -66,8 +80,8 @@ def _new_server(version: str) -> MCPServer:
     1.x and an empty string on 2.x.
     """
     if _MCP2:
-        return MCPServer("genome-memory", version=version)
-    server = MCPServer("genome-memory")
+        return MCPServer("genome-memory", version=version, instructions=INSTRUCTIONS)
+    server = MCPServer("genome-memory", instructions=INSTRUCTIONS)
     server._mcp_server.version = version
     return server
 
@@ -75,6 +89,14 @@ def _new_server(version: str) -> MCPServer:
 mcp = _new_server(__version__)
 
 _mem: Memory | None = None
+
+UserId = Annotated[str, Field(
+    description="Whose memory to use. Each user_id is separate, so use the same one every time."
+)]
+DecisionId = Annotated[str, Field(
+    description='The id from record_decision, recall or audit_decision(about=...), e.g. "dec_sha_..."'
+)]
+Facts = dict[str, str | int | float | bool] | None
 
 
 def _db_path() -> str:
@@ -95,16 +117,16 @@ def memory() -> Memory:
 
 
 @mcp.tool()
-def remember(content: str, user_id: str = "default") -> str:
+def remember(
+    content: Annotated[str, Field(description="The fact, preference or note to remember.")],
+    user_id: UserId = "default",
+) -> str:
     """Store a fact or note in long-term memory.
 
     Fully local -- embeds the text with a local model and writes it to a local
     SQLite file. No LLM call, no network. Use this whenever the user tells you
-    something worth remembering across sessions (preferences, facts, decisions).
-
-    Args:
-        content: The text to remember (a fact, preference, or note).
-        user_id: Namespace to store under (default "default"). Use per-end-user.
+    something worth remembering across sessions, such as a preference or a fact. For
+    a decision that may need explaining later, use record_decision instead.
     """
     content = (content or "").strip()
     if not content:
@@ -114,18 +136,17 @@ def remember(content: str, user_id: str = "default") -> str:
 
 
 @mcp.tool()
-def recall(query: str, limit: int = 5, user_id: str = "default") -> str:
+def recall(
+    query: Annotated[str, Field(description="What to look for: a question or topic.")],
+    limit: Annotated[int, Field(description="Most memories to return, 1 to 50.")] = 5,
+    user_id: UserId = "default",
+) -> str:
     """Search long-term memory for information relevant to a query.
 
     Read-only, fully local semantic search. Call this before answering when the
     user refers to past context, preferences, or previously-shared facts.
-    A recorded decision is listed with its decision_id, for retry_decision and
-    audit_decision.
-
-    Args:
-        query: What to look for (a question or topic).
-        limit: Max memories to return (1-50, default 5).
-        user_id: Namespace to search (default "default").
+    A decision is listed with its decision_id, what it is about, and who may retry it.
+    To see every decision about one thing, use audit_decision(about=...) instead.
     """
     query = (query or "").strip()
     if not query:
@@ -134,11 +155,18 @@ def recall(query: str, limit: int = 5, user_id: str = "default") -> str:
     hits = memory().search(query, user_id=user_id, limit=limit)
     if not hits:
         return f"No relevant memories found for '{query}' (user={user_id})."
-    return "\n".join(
+    lines = [
         f"- {h.content}  (relevance {h.score:.2f}"
-        + (f", decision_id {h.id})" if h.record.operator == DECISION_OPERATOR else ")")
+        + (f", {recall_details(memory(), h.record)})"
+           if h.record.operator == DECISION_OPERATOR else ")")
         for h in hits
-    )
+    ]
+    if any(h.record.operator == DECISION_OPERATOR for h in hits):
+        lines.append(
+            "Next: pass a decision's id to audit_decision to explain it, and to see "
+            "whether a newer decision replaced it."
+        )
+    return "\n".join(lines)
 
 
 def _closest_in_history(query: str, user_id: str) -> SearchResult | None:
@@ -155,7 +183,16 @@ def _closest_in_history(query: str, user_id: str) -> SearchResult | None:
 
 @mcp.tool()
 def forget(
-    query: str, user_id: str = "default", min_score: float = 0.5, erase: bool = False
+    query: Annotated[str, Field(description="Describes the one memory to remove.")],
+    user_id: UserId = "default",
+    min_score: Annotated[float, Field(
+        description="How relevant the match must be, -1 to 1. Lower it only once the "
+        "reported candidate is confirmed to be the memory meant."
+    )] = 0.5,
+    erase: Annotated[bool, Field(
+        description="Remove it permanently, keeping no history. Also finds facts that were "
+        "forgotten earlier. Decision records keep their copy of a fact."
+    )] = False,
 ) -> str:
     """Delete the single memory most relevant to `query`, if it is relevant enough.
 
@@ -171,14 +208,6 @@ def forget(
     A forgotten fact no longer shows up in recall, but facts_known_at still knows it
     was on file before. Forgetting the subject of facts forgets those facts too. For
     a privacy request use `erase`, or reset_memories to erase the user completely.
-
-    Args:
-        query: Describes the memory to remove.
-        user_id: Namespace to delete from (default "default").
-        min_score: Relevance floor (default 0.5). Lower it only when the
-            reported candidate is confirmed to be the memory meant.
-        erase: Remove it permanently, keeping no history. Also finds facts that
-            were forgotten earlier. Decision records keep their copy of a fact.
     """
     query = (query or "").strip()
     if not query:
@@ -225,81 +254,54 @@ def forget(
 
 
 @mcp.tool()
-def reset_memories(user_id: str = "default") -> str:
+def reset_memories(
+    user_id: Annotated[str, Field(
+        description="Whose memory to erase. No other user_id is touched."
+    )] = "default",
+) -> str:
     """Delete EVERYTHING stored for a user. Destructive and irreversible.
 
     This is the full erasure: memories, facts, the history of forgotten facts and
     decision records all go, including the decisions that forget refuses to delete.
-
-    Args:
-        user_id: Namespace to clear (default "default"). This never clears other
-            users' namespaces.
     """
     n = memory().reset(user_id=user_id)
     return f"Cleared {n} memories for user '{user_id}', including any decision records."
 
 
-def _decision_summary(decision, heading: str) -> str:
-    evidence = "; ".join(
-        f"{f.fact_type} = {f.value}" + (f" (per {f.believed_by})" if f.believed_by else "")
-        for f in decision.facts
-    )
-    if decision.requires_retry_token:
-        who = f"{decision.retry_authority or 'anyone'}, with the retry_token"
-    else:
-        who = decision.retry_authority or "nobody (retry_authority was not set)"
-    summary = (
-        f"{heading}: {decision.outcome}\n"
-        f"decision_id: {decision.id}\n"
-        f"evidence: {evidence or 'none recorded'}\n"
-        f"may be retried by: {who}"
-    )
-    if decision.retry_token:
-        summary += (
-            f"\nretry_token: {decision.retry_token}\n"
-            "Keep this token: it is shown only once, and every retry needs it."
-        )
-    return summary
-
-
-def _no_decision(decision_id: str, user_id: str) -> str:
-    return (
-        f"No decision '{decision_id}' found for user '{user_id}'. "
-        "Use recall to look up the decision_id."
-    )
-
-
 @mcp.tool()
 def record_decision(
-    outcome: str,
-    about: str = "",
-    facts: dict[str, str | int | float | bool] | None = None,
-    rationale: str = "",
-    decided_by: str = "",
-    retry_authority: str = "",
-    issue_retry_token: bool = False,
-    user_id: str = "default",
+    outcome: Annotated[str, Field(
+        description='What was decided, e.g. "approve the refund".'
+    )],
+    about: Annotated[str, Field(
+        description='The person, company or thing it concerns, e.g. "order 1042". Set it '
+        "whenever there is one: decisions are found by it, and everything known about it "
+        "now is saved as evidence."
+    )] = "",
+    facts: Annotated[Facts, Field(
+        description='Facts relied on, e.g. {"status": "damaged"}. Needs about. They are '
+        "also remembered as true from now, according to decided_by."
+    )] = None,
+    rationale: Annotated[str, Field(description="Why, in a sentence.")] = "",
+    decided_by: Annotated[str, Field(
+        description="Who decided: a person's or agent's name."
+    )] = "",
+    retry_authority: Annotated[str, Field(
+        description="The only name that may change this decision later. It cannot be added "
+        "afterwards. Leave it empty to make the decision final, unless issue_retry_token "
+        "is set: then whoever has the token may."
+    )] = "",
+    issue_retry_token: Annotated[bool, Field(
+        description="Also require a secret for every retry, because a name can be claimed by "
+        "anyone. The secret is in the reply, once. Give it only to whoever may retry."
+    )] = False,
+    user_id: UserId = "default",
 ) -> str:
     """Record a decision permanently, with the facts it was based on.
 
-    Use this when a choice may need explaining later. The record cannot be edited,
-    and later facts do not change its evidence. Only `outcome` is required.
-    Returns the decision_id that retry_decision and audit_decision take.
-
-    Args:
-        outcome: What was decided, e.g. "approve the refund".
-        about: The person, company or thing it concerns, e.g. "order 1042".
-            Everything known about it now is saved as evidence.
-        facts: Facts relied on, e.g. {"status": "damaged"}. Needs `about`. They
-            are also remembered as currently true, according to `decided_by`.
-        rationale: Why, in a sentence.
-        decided_by: Who decided (a person or agent name).
-        retry_authority: The only name allowed to retry this decision. It cannot
-            be added later; leave it empty to make the decision final.
-        issue_retry_token: Also require a secret for every retry, so that knowing
-            a name is not enough. The secret is returned once. Give it only to
-            whoever may retry.
-        user_id: Namespace to store under (default "default").
+    Use this, not remember, when a choice may need explaining later. The record cannot
+    be edited, and later facts do not change its evidence. The reply has the
+    decision_id, says who may retry the decision, and what to do next.
     """
     try:
         decision = record_decision_about(
@@ -314,37 +316,39 @@ def record_decision(
             user_id=user_id,
         )
     except ValueError as exc:  # GenomeError is a ValueError
-        return f"Decision not recorded: {exc}"
-    return _decision_summary(decision, "Decision recorded")
+        return f"Decision not recorded: {explained(exc)}"
+    return saved_decision(memory(), decision, "Decision recorded")
 
 
 @mcp.tool()
 def retry_decision(
-    decision_id: str,
-    outcome: str,
-    actor: str,
-    facts: dict[str, str | int | float | bool] | None = None,
-    rationale: str = "",
-    retry_token: str = "",
-    user_id: str = "default",
+    decision_id: DecisionId,
+    outcome: Annotated[str, Field(
+        description='The new decision, e.g. "deny the refund".'
+    )],
+    actor: Annotated[str, Field(
+        description="Who is deciding now. Must be the decision's retry_authority, if it "
+        "names one. Only give a name you are acting for."
+    )],
+    facts: Annotated[Facts, Field(
+        description='New facts relied on, e.g. {"status": "repaired"}. Only for a decision '
+        "recorded with about."
+    )] = None,
+    rationale: Annotated[str, Field(
+        description="Why the decision is being made again."
+    )] = "",
+    retry_token: Annotated[str, Field(
+        description="The secret issued with the first decision, if there was one. Every "
+        "later retry needs the same one."
+    )] = "",
+    user_id: UserId = "default",
 ) -> str:
-    """Decide again. Records a new decision linked to the original, which is kept.
+    """Change a decision: record a new one linked to the original, which is kept.
 
-    Refused unless `actor` is the original's `retry_authority`, and `retry_token` is
-    right if one was issued, and always after revoke_retry. Refused attempts are shown
-    by audit_decision. Never pass a name you are not acting for in order to get
-    past a refusal.
-
-    Args:
-        decision_id: The decision to retry, from record_decision or recall.
-        outcome: The new decision.
-        actor: Who is retrying (a person or agent name).
-        facts: New facts relied on, e.g. {"status": "repaired"}. Only for a
-            decision recorded with `about`.
-        rationale: Why the decision is being made again.
-        retry_token: The secret issued with the original decision, if there was
-            one. The new decision needs the same token.
-        user_id: Namespace the decision belongs to (default "default").
+    Only the decision's retry_authority may, with its retry_token if one was issued,
+    and nobody can after revoke_retry. A refusal changes nothing, says why and what to
+    do instead, and is shown by audit_decision. Never pass a name you are not acting
+    for to get past one.
     """
     decision_id = decision_id.strip()
     try:
@@ -359,32 +363,33 @@ def retry_decision(
             user_id=user_id,
         )
     except MemoryNotFoundError:
-        return _no_decision(decision_id, user_id)
+        return no_decision(decision_id, user_id)
     except RetryAuthorityError as exc:
-        return f"Retry refused, nothing was changed: {exc}"
+        return f"Retry refused, nothing was changed: {explained(exc)}"
     except ValueError as exc:
-        return f"Decision not retried: {exc}"
-    return _decision_summary(decision, f"Retry of {decision_id} recorded")
+        return f"Decision not retried: {explained(exc)}"
+    return saved_decision(memory(), decision, f"Retry of {decision_id} recorded")
 
 
 @mcp.tool()
 def revoke_retry(
-    decision_id: str, reason: str, revoked_by: str = "", user_id: str = "default"
+    decision_id: DecisionId,
+    reason: Annotated[str, Field(description="Why retries are being stopped.")],
+    revoked_by: Annotated[str, Field(
+        description="Who asked for it: a person's or agent's name."
+    )] = "",
+    user_id: UserId = "default",
 ) -> str:
-    """Permanently stop a decision from being retried. Cannot be undone.
+    """PERMANENTLY stop a decision from being changed. This can never be undone.
 
     Applies to the original decision and every retry of it, whichever one is named,
     and even to someone who has the retry_token. The decisions themselves are kept.
     Only do this when the user, or whoever is responsible for the decision, asks.
-
-    Args:
-        decision_id: Any decision in the chain, from record_decision or recall.
-        reason: Why retries are being stopped.
-        revoked_by: Who asked for it (a person or agent name).
-        user_id: Namespace the decision belongs to (default "default").
     """
     decision_id = decision_id.strip()
     try:
+        stored = memory().store.get(decision_id)
+        already = stored is not None and retry_blocker(memory(), stored) == "revoked"
         revocation = memory().revoke_retry(
             decision_id,
             reason=reason.strip(),
@@ -392,90 +397,138 @@ def revoke_retry(
             user_id=user_id,
         )
     except MemoryNotFoundError:
-        return _no_decision(decision_id, user_id)
+        return no_decision(decision_id, user_id)
     except ValueError as exc:
-        return f"Retry permission not revoked: {exc}"
+        return f"Retry permission not revoked: {explained(exc)}"
     return (
-        f"Retry permission is revoked for decision {revocation.decision_id} and every "
-        f"retry of it, since {_iso(revocation.revoked_at)}"
+        f"Retry permission {'was already' if already else 'is now'} permanently revoked for decision "
+        f"{revocation.decision_id} and every retry of it, since "
+        f"{readable_time(revocation.revoked_at)}"
         + (f" by {revocation.revoked_by}" if revocation.revoked_by else "")
-        + f": {revocation.reason}"
+        + f": {revocation.reason}\n"
+        "Next: the decisions are kept, and audit_decision still explains them. If a new "
+        "choice is needed, use record_decision."
     )
 
 
 @mcp.tool()
-def audit_decision(decision_id: str, user_id: str = "default") -> str:
-    """Explain a decision: why it was made, and what has changed since. Read-only.
+def audit_decision(
+    decision_id: Annotated[str, Field(
+        description="The one decision to explain. Leave it empty to list decisions by about."
+    )] = "",
+    user_id: UserId = "default",
+    about: Annotated[str, Field(
+        description='List every decision about this person, company or thing, e.g. "order '
+        '1042". Ignored when decision_id is given.'
+    )] = "",
+) -> str:
+    """Find decisions by subject, or explain one decision in full. Read-only.
 
-    Returns a JSON report: `decision` (outcome, rationale and original evidence),
+    With `about`: a list of the decisions about it, newest first, each with its
+    decision_id and who may retry it.
+
+    With `decision_id`: a JSON report. Start with `summary`, which says in plain
+    sentences what was decided and why, what has changed since, whether a newer
+    decision replaced it, and who may still retry it. The detail is in `decision`
+    (outcome, rationale and original evidence),
     `changes` (how that evidence reads with what is known now), `agents` (who
     believed what, and where they disagree), `revision_chain` (every retry),
     `retry_revocation` and `refused_retries` (whether retries were stopped, and who
-    was refused) and `integrity` (whether the record still matches its signature). Times are Unix
-    seconds.
-
-    Args:
-        decision_id: The decision to explain, from record_decision or recall.
-        user_id: Namespace the decision belongs to (default "default").
+    was refused) and `integrity` (whether the record still matches its signature).
+    Times are readable in `summary` and Unix seconds in the detail.
     """
     decision_id = decision_id.strip()
     if not decision_id:
-        return "Provide the `decision_id` to audit."
+        if about.strip():
+            return decisions_listed(memory(), about.strip(), user_id)
+        return (
+            "Provide the `decision_id` of a decision to explain it, or `about` to list the "
+            'decisions about something, e.g. about="order 1042".'
+        )
     try:
         report = memory().decision_audit(decision_id, user_id=user_id)
     except MemoryNotFoundError:
-        return _no_decision(decision_id, user_id)
+        return no_decision(decision_id, user_id)
     except ValueError as exc:
-        return f"Could not audit: {exc}"
+        return f"Could not audit: {explained(exc)}"
     return json.dumps(report, indent=2, ensure_ascii=False)
 
 
 def _epoch(moment: str) -> float:
     """Unix seconds from an ISO date or time (UTC unless it says otherwise), or a number."""
     try:
-        return float(moment)
+        epoch = float(moment)
     except ValueError:
         parsed = datetime.fromisoformat(moment)
-    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)).timestamp()
-
-
-def _iso(epoch: float) -> str:
-    try:
-        return datetime.fromtimestamp(epoch, UTC).isoformat(timespec="seconds")
-    except (OverflowError, OSError, ValueError):  # outside the years datetime covers
-        return str(epoch)
+        return (parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)).timestamp()
+    if not math.isfinite(epoch):
+        raise ValueError(f"{moment} is not a time")
+    return epoch
 
 
 @mcp.tool()
-def facts_known_at(about: str, known_at: str = "", user_id: str = "default") -> str:
+def facts_known_at(
+    about: Annotated[str, Field(
+        description="The person, company or thing, as named in record_decision."
+    )],
+    known_at: Annotated[str, Field(
+        description='The moment to look back to: "2026-12-01" (the start of that day) or '
+        '"2026-12-01T15:30:00Z". UTC unless it has an offset. Empty means now.'
+    )] = "",
+    user_id: UserId = "default",
+) -> str:
     """List the facts on file about something, now or as they stood at a past moment.
 
     Read-only. Answers "what did we know about this at the time?": facts learned
     later are left out, and facts forgotten since are included.
-
-    Args:
-        about: The person, company or thing, as named in record_decision.
-        known_at: The moment to look back to, e.g. "2026-12-01" or
-            "2026-12-01T15:30:00Z" (UTC if no offset). Empty means now.
-        user_id: Namespace to look in (default "default").
     """
     about, known_at = about.strip(), known_at.strip()
     if not about:
         return "Provide `about`, the thing to list facts for."
+    now = time.time()
     try:
-        moment = _epoch(known_at) if known_at else time.time()
+        moment = _epoch(known_at) if known_at else now
+    except (OSError, OverflowError, ValueError):
+        return (
+            f"Could not read known_at '{known_at}'.\n"
+            'Next: use a date like "2026-12-01", which means the start of that day, or a '
+            'time like "2026-12-01T15:30:00Z", or leave it empty for now. It is '
+            f"{readable_time(now)}."
+        )
+    try:
         facts = facts_known_about(memory(), about, known_at=moment, user_id=user_id)
     except ValueError as exc:
-        return f"Could not look that up: {exc}"
+        return f"Could not look that up: {explained(exc)}"
     if not facts:
-        return f"No facts were on file about '{about}' at {_iso(moment)} (user={user_id})."
+        reply = (
+            f"No facts were on file about '{about}' at {readable_time(moment)} "
+            f"(user={user_id}).\nNext: "
+        )
+        current = facts_known_about(memory(), about, known_at=now, user_id=user_id)
+        if current:
+            return reply + f"there are {len(current)} on file now; leave known_at empty."
+        return reply + (
+            "check the name, which must be the one used in record_decision, or search "
+            "with recall."
+        )
     return "\n".join(
         f"- {f.fact_type} = {f.value}"
         + (f" (per {f.believed_by})" if f.believed_by else "")
-        + f", true from {_iso(f.valid_from)}"
-        + (f" until {_iso(f.valid_until)}" if f.valid_until is not None else "")
+        + f", true from {readable_time(f.valid_from)}"
+        + (f" until {readable_time(f.valid_until)}" if f.valid_until is not None else "")
         for f in facts
     )
+
+
+@mcp.prompt()
+def review_decisions(
+    about: Annotated[str, Field(
+        description='The person, company or thing to review, e.g. "order 1042".'
+    )],
+    user_id: UserId = "default",
+) -> str:
+    """Explain in plain language what was decided about something, and why."""
+    return review_prompt(about, user_id)
 
 
 def _uv_cache_env() -> str | None:

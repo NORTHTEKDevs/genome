@@ -427,7 +427,8 @@ Memories persist in `~/.genome/memories.db` (override with the
 | `record_decision(outcome, about, facts, rationale, decided_by, retry_authority, issue_retry_token)` | Save a decision and the facts behind it. Only `outcome` is required. Returns a `decision_id`, and a `retry_token` if asked. |
 | `retry_decision(decision_id, outcome, actor, facts, rationale, retry_token)` | Decide again. Only the decision's `retry_authority` may, with its token if it has one; the original is kept. |
 | `revoke_retry(decision_id, reason, revoked_by)` | Permanently stop retries of a decision and of every retry of it. |
-| `audit_decision(decision_id)` | Explain it: a JSON report with the original evidence, what has changed since, who disagrees, every retry, and any that were stopped or refused. |
+| `audit_decision(about)` | Find decisions: every one about something, newest first, with its id and who may retry it. |
+| `audit_decision(decision_id)` | Explain one: a plain-language `summary`, then a JSON report with the original evidence, what has changed since, who disagrees, every retry, and any that were stopped or refused. |
 | `facts_known_at(about, known_at)` | The facts on file about something, now or at a past date, including ones forgotten since. |
 
 ```text
@@ -436,12 +437,32 @@ record_decision(outcome="approve refund", about="order 1042", facts={"status": "
 retry_decision(decision_id="dec_...", outcome="deny refund", actor="manager",
                facts={"status": "used"})
 revoke_retry(decision_id="dec_...", reason="case closed", revoked_by="legal")
+audit_decision(about="order 1042")
 audit_decision(decision_id="dec_...")
 facts_known_at(about="order 1042", known_at="2026-12-01")
 ```
 
-Each also takes `user_id` and never sees another user's decisions. `recall` shows the
-`decision_id` of any decision it finds. `forget` will not delete a decision;
+#### Using decisions with an AI agent
+
+The server explains this flow to the agent when it connects, so you can ask in your own words:
+
+1. **"What have we decided about order 1042?"** The agent calls `audit_decision(about=...)`. In
+   clients that show MCP prompts, `review_decisions` asks for the same thing in one step.
+2. **"Approve the refund, and record why. Only Dana may change it."** It calls
+   `record_decision` with `retry_authority="Dana"`. Name that person now: it cannot be added
+   later, and without it the decision is final. The reply gives the `decision_id`.
+3. **"Why did we do that?"** `audit_decision(decision_id=...)` starts with a `summary`: what was
+   decided, by whom and when, what has changed since, and who may still change it.
+4. **"Dana wants to deny it instead."** `retry_decision` records a new decision and keeps the
+   first one. A refused retry says who may do it, and what to do instead.
+5. **"Case closed, no more changes."** `revoke_retry` is permanent, for that decision and every
+   retry of it. Nobody can undo it.
+
+Use the same subject name each time ("order 1042", capital letters do not matter). If you asked
+for a `retry_token`, save it yourself: it is shown once and cannot be recovered.
+
+Each tool also takes `user_id` and never sees another user's decisions. `recall` shows the
+`decision_id` of any decision it finds, what it is about, and who may retry it. `forget` will not delete a decision;
 `reset_memories` erases a user completely. The names in `actor` and `user_id` are taken at
 the client's word, so these checks guard against mistakes, not against a hostile client. For
 retries, `issue_retry_token=true` closes that gap: the token appears once in the reply, so

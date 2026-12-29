@@ -58,6 +58,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   gets the same error, which now also has a `reason`.
 - `decision_audit` reports both, for any decision in the chain, as `retry_revocation` and
   `refused_retries`. Neither kind of record is returned by search or `recall`.
+- **Decisions are easier to use from an AI agent.** The MCP server now sends instructions
+  for the whole flow, describes every tool parameter, and offers a `review_decisions`
+  prompt. `audit_decision(about="order 1042")` lists a subject's decisions with their ids
+  and who may retry each. `recall` shows that too. Replies and errors say what to do next.
+- `decision_audit` starts with `summary`: the main points in plain sentences, with
+  readable times. Also in the HTTP audit and the TypeScript type.
 - `MemoryStore.exclusive()`, a transaction that keeps other processes out. Custom stores
   work without it, but then only calls through one `Memory` are kept apart.
 - **Deleted facts stay in history without a journal.** After `Memory.delete` on a
@@ -89,6 +95,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `decision_audit` no longer fails when a linked decision was altered to have an
+  unreadable date. It is shown as altered, like any other.
 - **Decision records could be lost or rewritten** by consolidation, conflict
   resolution, `Memory.update`/`delete`, and the MCP `forget` tool. All of them now
   leave decisions alone; `update` and `delete` raise `DecisionProtectedError`

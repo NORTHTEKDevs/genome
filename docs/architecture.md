@@ -49,6 +49,7 @@ How genome is structured and why.
 | `genome.memory.decision_integrity` | Decision signatures, and what they do and do not detect |
 | `genome.memory.retry_control` | Who may retry: the checks, revocation, and the record of refused retries |
 | `genome.memory.decision_audit` | The decision audit report |
+| `genome.memory.decision_summary` | Decisions in plain sentences, for the audit `summary` and the MCP tools |
 | `genome.memory.by_name` | Decision and fact calls by subject name, shared by the MCP and HTTP servers |
 | `genome.memory.repair` | Explicit repair of overlapping fact windows (`genome-repair`) |
 | `genome.memory.belief` | Bi-temporal ingest, as-of answering, `explain_belief` |

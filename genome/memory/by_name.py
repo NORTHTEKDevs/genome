@@ -85,11 +85,16 @@ def record_decision_about(
     Everything currently known about the subject is cited, not only ``facts``.
     """
     if not (outcome := outcome.strip()):
-        raise ValueError("outcome was empty")
+        raise ValueError(
+            'outcome was empty. Say what was decided, e.g. "approve the refund"'
+        )
     evidence = _clean_facts(facts)
     about, decided_by = _clean(about), _clean(decided_by)
     if evidence and about is None:
-        raise ValueError("facts need about, the thing the facts describe")
+        raise ValueError(
+            "facts need about, the person, company or thing they describe, "
+            'e.g. about="order 1042"'
+        )
     entity_id = None
     if about is not None:
         entity_id = find_or_create_entity(
@@ -130,7 +135,10 @@ def retry_decision_with_facts(
     """
     outcome, actor = outcome.strip(), actor.strip()
     if not outcome or not actor:
-        raise ValueError("outcome and actor are both required")
+        raise ValueError(
+            "outcome (the new decision) and actor (the name of whoever is making it) "
+            "are both required"
+        )
     evidence = _clean_facts(facts)
     retry_token = _clean(retry_token)
     original = authorize_retry(

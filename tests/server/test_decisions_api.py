@@ -186,6 +186,7 @@ def test_an_altered_record_is_409_but_can_be_listed_and_audited(client, mem):
     assert listed["integrity"] == "invalid"
     audit = client.get(f"{url}/audit", params=ALICE)
     assert audit.json()["integrity"]["status"] == "invalid"
+    assert audit.json()["summary"][0].startswith("WARNING")
 
 
 ROUTES = [

@@ -149,7 +149,7 @@ Relation constants: `SUPERSEDES`, `CONTRADICTS`, `DERIVED_FROM`, `RELATES_TO`, `
 | `retry_decision(decision_id, outcome, *, actor, retry_token, fact_ids, ...)` | New decision linked to the original. Only `retry_authority` may retry, with the [retry token](#retry-tokens) if there is one; anyone else gets `RetryAuthorityError`. The recommended way to revise a decision. |
 | `may_retry_decision(decision_id, *, actor, retry_token, user_id, agent_id) -> bool` | Whether `actor` may retry, with that token if one is needed. False outside the given scope. |
 | `revoke_retry(decision_id, *, reason, revoked_by, user_id, agent_id)` | Permanently stop retries of a decision and of every retry of it. Returns a `RetryRevocation`. [Details](#revoking-retries). |
-| `decision_audit(decision_id, ...) -> dict` | JSON-serializable report: evidence, changes since, each agent's account, revision chain, [revoked and refused retries](#refused-retries), signature status. |
+| `decision_audit(decision_id, ...) -> dict` | JSON-serializable report: a `summary` in plain sentences (for reading, not parsing), evidence, changes since, each agent's account, revision chain, [revoked and refused retries](#refused-retries), signature status. |
 | `admin_delete_decision(decision_id, *, reason, deleted_by, ...)` | Delete one decision and leave a signed record of who and why. |
 
 #### Deleting and erasing
@@ -256,7 +256,7 @@ through, and appears in the audit of every decision in the chain:
 | `record_decision` | **`outcome`**, `about`, `facts`, `rationale`, `decided_by`, `retry_authority`, `issue_retry_token`, `user_id` |
 | `retry_decision` | **`decision_id`**, **`outcome`**, **`actor`**, `facts`, `rationale`, `retry_token`, `user_id` |
 | `revoke_retry` | **`decision_id`**, **`reason`**, `revoked_by`, `user_id` |
-| `audit_decision` | **`decision_id`**, `user_id` |
+| `audit_decision` | `decision_id` to explain one decision, or `about` to list a subject's; `user_id` |
 | `facts_known_at` | **`about`**, `known_at` (ISO date or time, UTC unless it has an offset; empty means now), `user_id` |
 
 `about` names the entity, found or created in the user's scope. `facts` is a flat
@@ -264,7 +264,11 @@ object, recorded on that entity as true from now and believed by `decided_by` (o
 `actor`); a value already on file is not repeated. The decision then cites everything
 currently known about the entity, not only `facts`. A retry that is given `facts` is
 evaluated at the present time. `audit_decision` returns the `decision_audit` report as
-JSON. Errors come back as text. `user_id` defaults to `"default"`, and another user's
+JSON, or with `about` a text list of that subject's newest 20 decisions, each with its id
+and who may retry it. Errors come back as text, with the next step where there is one.
+The server also sends instructions that explain the whole flow, and offers one MCP prompt,
+`review_decisions(about, user_id)`. For a walk-through see
+[Using decisions with an AI agent](../README.md#using-decisions-with-an-ai-agent). `user_id` defaults to `"default"`, and another user's
 decision is reported as not found. `user_id` and `actor` are not authenticated; a
 [retry token](#retry-tokens) is what proves the right to retry.
 
@@ -453,7 +457,8 @@ REST endpoints:
   `reason` (required), `revoked_by`
 - `GET /v1/decisions` -- newest first (`?about=&limit=`)
 - `GET /v1/decisions/{id}` -- one decision. `409` if the stored record was altered
-- `GET /v1/decisions/{id}/audit` -- the `decision_audit` report, revision chain included
+- `GET /v1/decisions/{id}/audit` -- the `decision_audit` report: a plain-language `summary`, then
+  the detail, revision chain included
 - `GET /v1/facts` -- facts on file about `?about=` or `?entity_id=`, as of `known_at`
   (Unix seconds, default now), optionally only those true at `valid_at`
 - `DELETE /v1/scope` -- reset scope (`?user_id=&agent_id=`)

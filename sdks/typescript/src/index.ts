@@ -209,6 +209,8 @@ export interface RecordedDecision extends Decision {
 }
 
 export interface DecisionAudit {
+  /** The main points in plain sentences, for people. The wording may change. */
+  summary: string[];
   report_version: number;
   generated_at: number;
   decision_id: string;

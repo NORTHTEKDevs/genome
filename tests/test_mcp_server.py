@@ -36,7 +36,7 @@ EXPECTED = {
         "decision_id", "outcome", "actor", "facts", "rationale", "retry_token", "user_id",
     },
     "revoke_retry": {"decision_id", "reason", "revoked_by", "user_id"},
-    "audit_decision": {"decision_id", "user_id"},
+    "audit_decision": {"decision_id", "about", "user_id"},
     "facts_known_at": {"about", "known_at", "user_id"},
 }
 
@@ -67,7 +67,7 @@ def test_destructive_tools_require_their_target():
     assert required["reset_memories"] == set()
     assert required["record_decision"] == {"outcome"}
     assert required["retry_decision"] == {"decision_id", "outcome", "actor"}
-    assert required["audit_decision"] == {"decision_id"}
+    assert required["audit_decision"] == set(), "either decision_id or about"
     assert required["facts_known_at"] == {"about"}
 
 

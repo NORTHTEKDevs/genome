@@ -62,6 +62,10 @@ MAX_SAVED_REFUSALS = 20
 #: Where the count of the remaining ones stops.
 MAX_COUNTED_REFUSALS = 1000
 _MAX_ACTOR_CHARS = 200
+_FIND_TOKEN = (
+    "The retry_token was shown once, when the first decision was recorded. Ask whoever kept it. A lost "
+    "token cannot be recovered; record a new decision instead."
+)
 _TOKEN_PATTERN = re.compile(r"grt_[A-Za-z0-9_-]{20,}")
 
 
@@ -104,7 +108,10 @@ def load_decision_record(
     if rec is None or not in_scope(rec, user_id, agent_id):
         return None
     if rec.operator != DECISION_OPERATOR:
-        raise ValueError(f"{decision_id} is not a decision record")
+        raise GenomeError(
+            f"{decision_id} is not a decision record",
+            hint='Pass the id of a decision; those start with "dec_".',
+        )
     return rec
 
 
@@ -172,35 +179,67 @@ def check_retry(
     # may retry.
     granted = expected_hash is not None if authority is None else authority == actor
     if not granted:
+        if authority is None:
+            raise RetryAuthorityError(
+                f"not authorized to retry decision {rec.id}: nobody may, because no "
+                "retry_authority was named when it was recorded",
+                hint="If a new choice is needed, use record_decision to record a new decision.",
+                reason="not_granted",
+            )
         raise RetryAuthorityError(
-            f"actor {actor!r} is not authorized to retry decision {rec.id}",
+            f"not authorized to retry decision {rec.id}: only {authority!r} may",
             hint=(
-                "Retry authority is granted on the decision record and is "
-                "independent of any agent's current belief. record_decision"
-                "(revises=...) takes the actor from decided_by."
+                "Ask them to decide. Do not pass that name unless you are acting for them."
+                + (" They also need its retry_token." if expected_hash is not None else "")
             ),
-            reason="not_granted" if authority is None else "wrong_actor",
+            reason="wrong_actor",
         )
     if expected_hash is not None:
         if not retry_token:
             raise RetryAuthorityError(
                 f"decision {rec.id} can only be retried with its retry token",
-                hint="Pass the retry_token returned when the decision was recorded.",
+                hint=_FIND_TOKEN,
                 reason="missing_token",
             )
         if not hmac.compare_digest(
             token_hash(retry_token).encode(), str(expected_hash).encode()
         ):
             raise RetryAuthorityError(
-                f"wrong retry token for decision {rec.id}", reason="wrong_token"
+                f"wrong retry token for decision {rec.id}",
+                hint=_FIND_TOKEN,
+                reason="wrong_token",
             )
     # Last, so that only a caller who could otherwise retry learns of a revocation.
     if find_by_purpose(memory, _revocation_of(chain_root(memory, rec))) is not None:
         raise RetryAuthorityError(
-            f"permission to retry decision {rec.id} has been revoked",
-            hint="This is final. If a new choice is needed, record a new decision.",
+            f"permission to retry decision {rec.id} was permanently revoked",
+            hint=(
+                "If a new choice is needed, use record_decision to record a new decision. "
+                "The audit of this one shows who revoked it and why."
+            ),
             reason="revoked",
         )
+
+
+def retry_blocker(memory: Any, rec: MemoryRecord) -> str | None:
+    """Why no one at all could retry this stored decision, or None if someone can.
+
+    ``unverified``, ``revoked``, ``not_granted`` or ``subject_deleted``. This is for
+    telling people where they stand. It is no permission check, and records nothing.
+    """
+    try:
+        root = chain_root(memory, rec)
+    except DecisionIntegrityError:
+        return "unverified"
+    meta = rec.metadata
+    if find_by_purpose(memory, _revocation_of(root)) is not None:
+        return "revoked"
+    if meta.get("retry_authority") is None and meta.get(RETRY_TOKEN_HASH_FIELD) is None:
+        return "not_granted"
+    entity_id = meta.get("entity_id")
+    if entity_id is not None and memory.store.get(entity_id) is None:
+        return "subject_deleted"
+    return None
 
 
 def _revocation_of(root: str) -> str:
@@ -417,6 +456,7 @@ __all__ = [
     "in_scope",
     "load_decision_record",
     "refusals_saved",
+    "retry_blocker",
     "retry_history",
     "revoke_retry",
     "token_hash",

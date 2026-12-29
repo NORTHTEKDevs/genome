@@ -3,6 +3,8 @@
 ``decision_audit`` returns plain dicts, lists, strings and numbers, so the report
 can go straight to ``json.dumps``. Top-level fields:
 
+- ``summary``: the main points as a list of plain sentences, with readable times. For
+  people and agents; its wording may change, so programs should read the other fields.
 - ``integrity``: whether the record still matches its signature. Unlike
   ``get_decision``, the audit does not raise on an altered record. It reports the
   contents next to an ``invalid`` status, because an auditor needs to see them.
@@ -41,6 +43,7 @@ from genome.memory.decision_integrity import (
     DECISION_OPERATOR,
     check_integrity,
 )
+from genome.memory.decision_summary import subject_name, summarize_audit
 from genome.memory.decisions import (
     DecisionRecord,
     FactSnapshot,
@@ -53,6 +56,7 @@ from genome.memory.decisions import (
 from genome.memory.retry_control import (
     RETRY_TOKEN_HASH_FIELD,
     load_decision_record,
+    retry_blocker,
     retry_history,
 )
 from genome.memory.schema import MemoryRecord
@@ -224,7 +228,10 @@ def _revision_chain(memory: Any, subject: MemoryRecord) -> list[dict[str, Any]]:
 
     def when(decision_id: str) -> float:
         rec = decisions.get(decision_id) or deletions[decision_id]
-        return float(rec.metadata.get("decided_at") or rec.created_at)
+        try:
+            return float(rec.metadata.get("decided_at") or rec.created_at)
+        except (TypeError, ValueError):  # altered; the entry's integrity says so
+            return rec.created_at
 
     # `seen` guards both walks: altered records could form a cycle.
     root, seen = subject.id, {subject.id}
@@ -323,6 +330,7 @@ def decision_audit(
     integrity = check_integrity(memory, rec)
     chain = _revision_chain(memory, rec)
     report: dict[str, Any] = {
+        "summary": [],
         "report_version": 1,
         "generated_at": time.time(),
         "decision_id": decision_id,
@@ -338,12 +346,16 @@ def decision_audit(
     except (KeyError, TypeError, ValueError):
         if integrity.is_readable:
             raise
+        report["summary"] = summarize_audit(report, about=None, blocker="unverified")
         return report
     instant = decision_instant(decision)
     facts_now = _facts_now(memory, decision, instant)
     report["decision"] = decision_to_dict(decision)
     report["changes"] = _changes(memory, rec, decision, facts_now, instant)
     report["agents"] = _agents(decision, facts_now, instant)
+    report["summary"] = summarize_audit(
+        report, about=subject_name(memory, rec), blocker=retry_blocker(memory, rec)
+    )
     return report
 
 
