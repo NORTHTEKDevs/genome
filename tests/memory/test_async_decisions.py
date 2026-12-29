@@ -20,7 +20,7 @@ METHODS = [
     "entity_timeline", "current_facts", "facts_valid_at", "facts_known_at",
     "merge_entity_facts", "repair_timelines", "record_decision", "get_decision",
     "list_decisions", "explain_decision", "may_retry_decision", "retry_decision",
-    "decision_audit", "admin_delete_decision",
+    "revoke_retry", "decision_audit", "admin_delete_decision",
 ]
 
 

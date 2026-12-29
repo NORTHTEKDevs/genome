@@ -123,7 +123,11 @@ def retry_decision_with_facts(
     user_id: str | None = None,
     agent_id: str | None = None,
 ) -> DecisionRecord:
-    """Retry a decision, saving new ``facts`` first. A refusal saves nothing."""
+    """Retry a decision, saving new ``facts`` first.
+
+    A refusal saves none of the facts, only a note of the attempt for the audit. The
+    exception is permission revoked in the instant after the facts were saved.
+    """
     outcome, actor = outcome.strip(), actor.strip()
     if not outcome or not actor:
         raise ValueError("outcome and actor are both required")

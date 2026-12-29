@@ -36,6 +36,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from genome.memory.decision_integrity import UNSEARCHABLE_OPERATORS
 from genome.memory.extraction import LLMCallFn
 from genome.memory.facade import Memory
 from genome.memory.graph import DERIVED_FROM
@@ -152,7 +153,10 @@ def build_raptor_tree(
         )
     # Start from existing atomic (non-summary) memories in scope
     all_records = memory.list_all(user_id=user_id, agent_id=agent_id)
-    atomic = [r for r in all_records if r.operator != RAPTOR_OPERATOR]
+    atomic = [
+        r for r in all_records
+        if r.operator != RAPTOR_OPERATOR and r.operator not in UNSEARCHABLE_OPERATORS
+    ]
     level_counts = [len(atomic)]
     summaries_created = 0
 

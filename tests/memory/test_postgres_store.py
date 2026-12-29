@@ -176,3 +176,66 @@ def test_integration_dim_mismatch_raises_clear_error(clean_pg):
         PostgresMemoryStore(dsn=POSTGRES_DSN, embedding_dim=4)
     assert "vector(" in str(ei.value)
     assert "embedding_dim=4" in str(ei.value)
+
+
+@pytest.mark.skipif(not POSTGRES_DSN, reason="POSTGRES_DSN not set")
+def test_integration_a_revocation_mid_retry_wins(clean_pg, monkeypatch):
+    from genome.memory.decisions import RetryAuthorityError
+    from genome.memory.facade import Memory
+    from tests.memory._fake_embed import FakeEmbeddingProvider
+
+    def connect():
+        return Memory(
+            storage=PostgresMemoryStore(dsn=POSTGRES_DSN, embedding_dim=8),
+            embedding_provider=FakeEmbeddingProvider(dim=8), decision_key=b"key",
+        )
+
+    with connect() as mem, connect() as other:
+        decision = mem.record_decision("approve", retry_authority="boss")
+        for _ in range(22):
+            with pytest.raises(RetryAuthorityError):
+                mem.retry_decision(decision.id, "x", actor="eve")
+        encode = mem.embed.encode
+
+        def revoke_then_encode(text):
+            other.revoke_retry(decision.id, reason="now")
+            return encode(text)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(mem.embed, "encode", revoke_then_encode)
+            with pytest.raises(RetryAuthorityError, match="revoked"):
+                mem.retry_decision(decision.id, "x", actor="boss")
+        assert len(mem.list_decisions()) == 1
+        report = mem.decision_audit(decision.id)
+        assert report["retry_revocation"]["integrity"]["status"] == "signed"
+        assert len(report["refused_retries"]["saved"]) == 20
+        extra = report["refused_retries"]["not_saved"]
+        assert (extra["count"], extra["integrity"]["status"]) == (3, "signed")
+        hits = mem.search("refused retry of decision", limit=50)
+        assert [h.id for h in hits] == [decision.id]
+        mem.reset()
+        assert other.count() == 0
+
+
+@pytest.mark.skipif(not POSTGRES_DSN, reason="POSTGRES_DSN not set")
+def test_integration_exclusive_waits_for_the_other_connection(clean_pg):
+    import threading
+
+    first = PostgresMemoryStore(dsn=POSTGRES_DSN, embedding_dim=8)
+    second = PostgresMemoryStore(dsn=POSTGRES_DSN, embedding_dim=8)
+    entered = threading.Event()
+
+    def enter():
+        with second.exclusive():
+            entered.set()
+
+    try:
+        waiting = threading.Thread(target=enter)
+        with first.exclusive():
+            waiting.start()
+            assert not entered.wait(0.3)
+        waiting.join(10)
+        assert entered.is_set()
+    finally:
+        first.close()
+        second.close()

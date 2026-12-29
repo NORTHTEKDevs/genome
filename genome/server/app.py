@@ -91,6 +91,8 @@ from genome.server.models import (
     RecordOut,
     ResetResponse,
     RetryDecisionRequest,
+    RetryRevocationOut,
+    RevokeRetryRequest,
     SearchHit,
     SearchRequest,
     SynthesizeRequest,
@@ -750,7 +752,8 @@ def create_app(memory: Memory | None = None):
         agent_id: str | None = Query(default=None, max_length=_MAX_ID_LEN),
     ) -> dict[str, Any]:
         """Explain a decision: its evidence, what has changed since, who disagrees,
-        its full revision chain, and whether the record is intact."""
+        its full revision chain, revoked and refused retries, and whether the record
+        is intact."""
         _require_scope(user_id, agent_id)
         with _decision_errors():
             return _memory().decision_audit(
@@ -765,7 +768,8 @@ def create_app(memory: Memory | None = None):
         """Decide again. The original is kept, and the new decision links to it.
 
         403 unless `actor` is the original's `retry_authority` (when it names one) and
-        `retry_token` is right (when one was issued). A refusal saves nothing.
+        `retry_token` is right (when one was issued), and always once retry permission
+        was revoked. A refusal saves nothing but a note of the attempt for the audit.
         """
         _require_scope(req.user_id, req.agent_id)
         with _decision_errors():
@@ -773,6 +777,22 @@ def create_app(memory: Memory | None = None):
                 _memory(), decision_id, **req.model_dump()
             )
         return DecisionOut.from_decision(decision)
+
+    @app.post(
+        "/v1/decisions/{decision_id}/revoke", response_model=RetryRevocationOut,
+        dependencies=[Depends(require_api_key)],
+    )
+    def revoke_retry(decision_id: str, req: RevokeRetryRequest):
+        """Withdraw retry permission for good, for a decision and every retry of it.
+
+        `decision_id` is any decision in the chain. Revoking again changes nothing and
+        returns the first revocation. Anyone with the API key may call this, and
+        `revoked_by` is recorded as given: check who is asking before you forward it.
+        """
+        _require_scope(req.user_id, req.agent_id)
+        with _decision_errors():
+            revocation = _memory().revoke_retry(decision_id, **req.model_dump())
+        return RetryRevocationOut.model_validate(revocation)
 
     @app.get(
         "/v1/facts", response_model=list[FactOut],

@@ -331,7 +331,8 @@ def retry_decision(
     """Decide again. Records a new decision linked to the original, which is kept.
 
     Refused unless `actor` is the original's `retry_authority`, and `retry_token` is
-    right if one was issued. Never pass a name you are not acting for in order to get
+    right if one was issued, and always after revoke_retry. Refused attempts are shown
+    by audit_decision. Never pass a name you are not acting for in order to get
     past a refusal.
 
     Args:
@@ -367,13 +368,50 @@ def retry_decision(
 
 
 @mcp.tool()
+def revoke_retry(
+    decision_id: str, reason: str, revoked_by: str = "", user_id: str = "default"
+) -> str:
+    """Permanently stop a decision from being retried. Cannot be undone.
+
+    Applies to the original decision and every retry of it, whichever one is named,
+    and even to someone who has the retry_token. The decisions themselves are kept.
+    Only do this when the user, or whoever is responsible for the decision, asks.
+
+    Args:
+        decision_id: Any decision in the chain, from record_decision or recall.
+        reason: Why retries are being stopped.
+        revoked_by: Who asked for it (a person or agent name).
+        user_id: Namespace the decision belongs to (default "default").
+    """
+    decision_id = decision_id.strip()
+    try:
+        revocation = memory().revoke_retry(
+            decision_id,
+            reason=reason.strip(),
+            revoked_by=revoked_by.strip() or None,
+            user_id=user_id,
+        )
+    except MemoryNotFoundError:
+        return _no_decision(decision_id, user_id)
+    except ValueError as exc:
+        return f"Retry permission not revoked: {exc}"
+    return (
+        f"Retry permission is revoked for decision {revocation.decision_id} and every "
+        f"retry of it, since {_iso(revocation.revoked_at)}"
+        + (f" by {revocation.revoked_by}" if revocation.revoked_by else "")
+        + f": {revocation.reason}"
+    )
+
+
+@mcp.tool()
 def audit_decision(decision_id: str, user_id: str = "default") -> str:
     """Explain a decision: why it was made, and what has changed since. Read-only.
 
     Returns a JSON report: `decision` (outcome, rationale and original evidence),
     `changes` (how that evidence reads with what is known now), `agents` (who
-    believed what, and where they disagree), `revision_chain` (every retry) and
-    `integrity` (whether the record still matches its signature). Times are Unix
+    believed what, and where they disagree), `revision_chain` (every retry),
+    `retry_revocation` and `refused_retries` (whether retries were stopped, and who
+    was refused) and `integrity` (whether the record still matches its signature). Times are Unix
     seconds.
 
     Args:

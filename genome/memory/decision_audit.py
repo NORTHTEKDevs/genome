@@ -17,6 +17,12 @@ can go straight to ``json.dumps``. Top-level fields:
   on which they disagree.
 - ``revision_chain``: the first decision and every retry of it, oldest first
   within each branch, including ones that were administratively deleted.
+- ``retry_revocation``: who withdrew retry permission for the chain, when and why, or
+  None.
+- ``refused_retries``: attempts to retry any decision in the chain that were refused.
+  ``saved`` lists the first ones: which decision, the ``actor`` that was claimed, and
+  the ``reason``. ``not_saved`` counts the rest, or is None; when ``count_is_capped``
+  there were at least that many. See ``genome.memory.retry_control``.
 
 # Copyright 2026 Northtek (FrostByte Digital LLC)
 # SPDX-License-Identifier: Apache-2.0
@@ -30,19 +36,24 @@ from dataclasses import asdict
 from typing import Any
 
 from genome.errors import MemoryNotFoundError
-from genome.memory.decision_integrity import check_integrity
-from genome.memory.decisions import (
+from genome.memory.decision_integrity import (
     DECISION_DELETION_OPERATOR,
     DECISION_OPERATOR,
-    RETRY_TOKEN_HASH_FIELD,
+    check_integrity,
+)
+from genome.memory.decisions import (
     DecisionRecord,
     FactSnapshot,
     decision_instant,
     decision_to_dict,
     decode_decision,
     fact_snapshot,
-    load_decision_record,
     snapshot_to_dict,
+)
+from genome.memory.retry_control import (
+    RETRY_TOKEN_HASH_FIELD,
+    load_decision_record,
+    retry_history,
 )
 from genome.memory.schema import MemoryRecord
 from genome.memory.store import REMOVED_AT_KEY
@@ -310,6 +321,7 @@ def decision_audit(
     if rec is None:
         raise MemoryNotFoundError(decision_id)
     integrity = check_integrity(memory, rec)
+    chain = _revision_chain(memory, rec)
     report: dict[str, Any] = {
         "report_version": 1,
         "generated_at": time.time(),
@@ -318,7 +330,8 @@ def decision_audit(
         "decision": None,
         "changes": None,
         "agents": None,
-        "revision_chain": _revision_chain(memory, rec),
+        "revision_chain": chain,
+        **retry_history(memory, rec, chain[0]["decision_id"]),
     }
     try:
         decision = decode_decision(rec, integrity=integrity.status)

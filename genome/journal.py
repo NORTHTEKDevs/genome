@@ -441,6 +441,9 @@ class JournalingStore(MemoryStore):
         self.journal.append({"op": "delete_edges_touching", "id": memory_id})
         return self.inner.delete_edges_touching(memory_id)
 
+    def exclusive(self):
+        return self.inner.exclusive()
+
     # -- reads (pass-through) -----------------------------------------------
 
     def get(self, memory_id: str) -> MemoryRecord | None:

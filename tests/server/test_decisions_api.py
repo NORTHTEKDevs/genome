@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 from genome.memory.decisions import RETRY_TOKEN_HASH_FIELD  # noqa: E402
 from genome.memory.facade import Memory  # noqa: E402
 from genome.server import app as server_app  # noqa: E402
+from tests._decision_counts import count_without_refusals  # noqa: E402
 from tests.memory._fake_embed import FakeEmbeddingProvider  # noqa: E402
 
 ALICE, BOB = {"user_id": "alice"}, {"user_id": "bob"}
@@ -69,9 +70,9 @@ def test_record_get_and_list(client):
 
 def test_retry_checks_authority_and_links_the_original(client, mem):
     first = _record(client)
-    before = mem.count()
+    before = count_without_refusals(mem)
     assert _retry(client, first["id"], actor="bot", facts={"a": "b"}).status_code == 403
-    assert mem.count() == before
+    assert count_without_refusals(mem) == before
     retried = _retry(client, first["id"], facts={"status": "used"}, rationale="inspected")
     assert retried.status_code == 201
     assert retried.json()["revises"] == first["id"]
@@ -90,10 +91,10 @@ def test_retry_token_is_issued_once_required_and_never_echoed(client, mem):
     assert response.headers["cache-control"] == "no-store"
     recorded = response.json()
     token, url = recorded["retry_token"], f"/v1/decisions/{recorded['id']}"
-    before = mem.count()
+    before = count_without_refusals(mem)
     assert _retry(client, recorded["id"]).status_code == 403
     wrong = _retry(client, recorded["id"], retry_token="grt_wrong", facts={"a": "b"})
-    assert wrong.status_code == 403 and mem.count() == before
+    assert wrong.status_code == 403 and count_without_refusals(mem) == before
     retried = _retry(client, recorded["id"], retry_token=token)
     assert retried.status_code == 201
     assert _retry(client, retried.json()["id"]).status_code == 403, "protection carries over"
@@ -221,3 +222,39 @@ def test_the_server_signs_with_the_key_from_the_environment(monkeypatch):
     )
     with server_app._build_memory_from_env() as m:
         assert m.record_decision("x").integrity == "signed"
+
+
+def test_revoking_over_http_stops_every_later_retry(client):
+    first = _record(client)
+    second = _retry(client, first["id"]).json()
+    url = f"/v1/decisions/{second['id']}/revoke"
+    body = {"reason": "case closed", "revoked_by": "legal"}
+    assert client.post(url, json={**body, **BOB}).status_code == 404
+    assert client.post(url, json={"revoked_by": "legal", **ALICE}).status_code == 422
+    assert client.post(url, json={**body, "reason": " ", **ALICE}).status_code == 400
+
+    revoked = client.post(url, json={**body, **ALICE})
+    assert revoked.status_code == 200, revoked.text
+    assert revoked.json()["decision_id"] == first["id"]
+    assert (revoked.json()["reason"], revoked.json()["revoked_by"]) == ("case closed", "legal")
+    again = client.post(url, json={"reason": "other", **ALICE})
+    assert again.json() == revoked.json()
+
+    for decision in (first, second):
+        refused = _retry(client, decision["id"])
+        assert refused.status_code == 403 and "revoked" in refused.json()["detail"]
+        audit = client.get(f"/v1/decisions/{decision['id']}/audit", params=ALICE).json()
+        assert audit["retry_revocation"]["reason"] == "case closed"
+    assert len(audit["refused_retries"]["saved"]) == 2
+
+
+def test_revoking_needs_the_api_key_and_a_scope(mem, monkeypatch):
+    monkeypatch.setenv("GENOME_API_KEY", "k")
+    monkeypatch.setenv("GENOME_REQUIRE_SCOPE", "1")
+    guarded = TestClient(server_app.create_app(memory=mem))
+    decision = mem.record_decision("x", retry_authority="boss", user_id="alice")
+    url, body = f"/v1/decisions/{decision.id}/revoke", {"reason": "done"}
+    assert guarded.post(url, json={**body, **ALICE}).status_code == 401
+    key = {"X-API-Key": "k"}
+    assert guarded.post(url, json=body, headers=key).status_code in (400, 403)
+    assert mem.may_retry_decision(decision.id, actor="boss")

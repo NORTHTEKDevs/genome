@@ -45,6 +45,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   it, so knowing the `retry_authority` name is no longer enough. Retries keep
   requiring the same token. Only a hash is stored, the decision signature covers it,
   and no API returns it. Decisions recorded without a token are unchanged.
+- **Retry permission can be revoked.** `Memory.revoke_retry(id, reason=..., revoked_by=...)`
+  stops every later retry of a decision and of all its retries, even with the right
+  actor and token. It is stored as its own signed record, so no decision changes, and it
+  is permanent. Revoking again returns the first revocation. A retry already in progress
+  when permission is revoked is refused, including one in another process on the same
+  SQLite or Postgres database. MCP `revoke_retry`, `POST /v1/decisions/{id}/revoke`,
+  TypeScript `revokeRetry`, `AsyncMemory.revoke_retry`.
+- **Refused retries are recorded**: which decision, the claimed actor, the reason and the
+  time, never the token. The first 20 per chain are saved as signed records; later ones
+  are only counted, up to 1000. `may_retry_decision` records nothing. The caller still
+  gets the same error, which now also has a `reason`.
+- `decision_audit` reports both, for any decision in the chain, as `retry_revocation` and
+  `refused_retries`. Neither kind of record is returned by search or `recall`.
+- `MemoryStore.exclusive()`, a transaction that keeps other processes out. Custom stores
+  work without it, but then only calls through one `Memory` are kept apart.
 - **Deleted facts stay in history without a journal.** After `Memory.delete` on a
   fact, or on an entity and so its facts, current queries no longer show it, but
   `facts_known_at` still does for times before the deletion. The records are kept in
@@ -67,7 +82,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Decisions over MCP**: `record_decision`, `retry_decision` and
   `audit_decision`. Evidence is given in plain words (`about="order 1042"`,
   `facts={"status": "damaged"}`), so no entity or fact ids are needed. Each tool
-  is confined to its `user_id`, and a refused retry saves nothing. `recall` now
+  is confined to its `user_id`, and a refused retry saves none of its facts. `recall` now
   shows the `decision_id` of any decision it lists.
 - `Memory.record_decision(revises=...)`, which was only on the module function.
 - `genome.memory.entities.find_or_create_entity(memory, name, ...)`.

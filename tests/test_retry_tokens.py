@@ -17,6 +17,7 @@ from genome.memory.decisions import (
     RetryAuthorityError,
 )
 from genome.memory.facade import Memory
+from tests._decision_counts import count_without_refusals
 from tests.memory._fake_embed import FakeEmbeddingProvider
 
 
@@ -53,15 +54,15 @@ def test_tokens_are_unique(mem):
 
 
 @pytest.mark.parametrize("bad", [None, "", "grt_wrong", "caf\u00e9"])
-def test_a_missing_or_wrong_token_is_refused_and_saves_nothing(mem, bad):
+def test_a_missing_or_wrong_token_is_refused_and_saves_no_decision(mem, bad):
     decision = mem.record_decision("approve", retry_authority="boss", issue_retry_token=True)
-    before = mem.count()
+    before = count_without_refusals(mem)
     with pytest.raises(RetryAuthorityError, match="retry token"):
         mem.retry_decision(decision.id, "deny", actor="boss", retry_token=bad)
     with pytest.raises(RetryAuthorityError, match="retry token"):
         mem.record_decision("deny", revises=decision.id, decided_by="boss", retry_token=bad)
     assert not mem.may_retry_decision(decision.id, actor="boss", retry_token=bad)
-    assert mem.count() == before
+    assert count_without_refusals(mem) == before
 
 
 def test_the_token_does_not_replace_a_named_authority(mem):
@@ -185,14 +186,14 @@ def test_mcp_issues_requires_and_never_repeats_the_token(mem):
         retry_authority="boss", issue_retry_token=True, user_id="alice",
     )
     token, decision_id = _field(reply, "retry_token"), _field(reply, "decision_id")
-    before = mem.count()
+    before = count_without_refusals(mem)
     for bad in ("", "grt_wrong"):
         refused = server.retry_decision(
             decision_id, "deny", actor="boss", facts={"status": "used"},
             retry_token=bad, user_id="alice",
         )
         assert refused.startswith("Retry refused") and "token" in refused
-    assert mem.count() == before
+    assert count_without_refusals(mem) == before
     retried = server.retry_decision(
         decision_id, "deny", actor="boss", retry_token=token, user_id="alice"
     )

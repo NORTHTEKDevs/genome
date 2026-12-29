@@ -35,6 +35,7 @@ EXPECTED = {
     "retry_decision": {
         "decision_id", "outcome", "actor", "facts", "rationale", "retry_token", "user_id",
     },
+    "revoke_retry": {"decision_id", "reason", "revoked_by", "user_id"},
     "audit_decision": {"decision_id", "user_id"},
     "facts_known_at": {"about", "known_at", "user_id"},
 }

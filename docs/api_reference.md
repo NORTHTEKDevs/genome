@@ -148,7 +148,8 @@ Relation constants: `SUPERSEDES`, `CONTRADICTS`, `DERIVED_FROM`, `RELATES_TO`, `
 | `explain_decision(decision_id, *, revised=False, ...)` | Original evidence, or (`revised=True`) what is now known about the decision's own point in time. The record is unchanged either way. |
 | `retry_decision(decision_id, outcome, *, actor, retry_token, fact_ids, ...)` | New decision linked to the original. Only `retry_authority` may retry, with the [retry token](#retry-tokens) if there is one; anyone else gets `RetryAuthorityError`. The recommended way to revise a decision. |
 | `may_retry_decision(decision_id, *, actor, retry_token, user_id, agent_id) -> bool` | Whether `actor` may retry, with that token if one is needed. False outside the given scope. |
-| `decision_audit(decision_id, ...) -> dict` | JSON-serializable report: evidence, changes since, each agent's account, revision chain, signature status. |
+| `revoke_retry(decision_id, *, reason, revoked_by, user_id, agent_id)` | Permanently stop retries of a decision and of every retry of it. Returns a `RetryRevocation`. [Details](#revoking-retries). |
+| `decision_audit(decision_id, ...) -> dict` | JSON-serializable report: evidence, changes since, each agent's account, revision chain, [revoked and refused retries](#refused-retries), signature status. |
 | `admin_delete_decision(decision_id, *, reason, deleted_by, ...)` | Delete one decision and leave a signed record of who and why. |
 
 #### Deleting and erasing
@@ -192,12 +193,69 @@ Relation constants: `SUPERSEDES`, `CONTRADICTS`, `DERIVED_FROM`, `RELATES_TO`, `
 - Set a `decision_key` as well. Without one, someone who can write to the database file
   can remove the hash and recompute the digest.
 
+#### Revoking retries
+
+```python
+m.revoke_retry(decision.id, reason="case closed", revoked_by="legal")
+```
+
+- It applies to the whole chain: name the first decision or any retry of it. After it
+  returns, `retry_decision` and `record_decision(revises=...)` raise `RetryAuthorityError`
+  (`reason == "revoked"`) for all of them, even with the right actor and token, and
+  `may_retry_decision` is False.
+- The revocation is a signed record of its own. No decision is changed.
+- It is permanent. Calling it again changes nothing and returns the first revocation,
+  with its original reason and author. If a new choice is needed, record a new decision.
+- A retry that is under way when permission is revoked is refused. The check and the
+  write are one transaction on SQLite and Postgres, so this also holds between
+  processes that share a database. A custom `MemoryStore` needs to implement
+  `exclusive()` for that; without it, it holds within one `Memory` object.
+  Upgrade every process that shares the database: earlier releases do not check
+  revocations.
+- **Your application decides who may revoke.** GENOME checks that the decision is in the
+  `user_id`/`agent_id` given, and records `revoked_by` without checking it. Over HTTP,
+  anyone with the API key can revoke; over MCP, any client of the server can. If your
+  end users reach either one, authenticate them first and set `revoked_by` yourself.
+- A chain with an altered record in it raises `DecisionIntegrityError` for a retry or a
+  revocation. Altering the revocation itself does not restore permission, but deleting
+  its row from the database file does; a keyed journal and `verify_journal` show that.
+
+#### Refused retries
+
+A retry refused with `RetryAuthorityError` is noted, whichever call or server it came
+through, and appears in the audit of every decision in the chain:
+
+```json
+"retry_revocation": {"id": "dec_hmac_...", "reason": "case closed", "revoked_by": "legal",
+                     "revoked_at": 1798500000.0, "integrity": {"status": "signed", "...": "..."}},
+"refused_retries": {
+  "saved": [{"id": "dec_hmac_...", "decision_id": "dec_hmac_...", "actor": "eve",
+             "reason": "wrong_actor", "refused_at": 1798500001.0, "integrity": {"...": "..."}}],
+  "not_saved": {"count": 7, "by_reason": {"wrong_actor": 7}, "count_is_capped": false, "...": "..."}
+}
+```
+
+- `reason` is `not_granted` (nobody may retry this decision), `wrong_actor`,
+  `missing_token`, `wrong_token` or `revoked`. `actor` is what the caller claimed, cut to
+  200 characters. The token is never stored, and neither is its hash.
+- The first 20 refusals of a chain are saved as separate signed records. Later ones raise
+  the count in one further record, which stops at 1000 (`count_is_capped`). The first are
+  kept rather than the latest, so an attempt cannot be pushed out by repeating it.
+- Asking with `may_retry_decision` is not an attempt. Neither is a decision outside the
+  caller's scope, which is reported as not found.
+- The caller gets the same error whether or not the note could be saved.
+- `update`, `delete`, `forget` and consolidation leave these records and revocations
+  alone, search and `recall` do not return them, and `reset` erases them. They count in
+  `count()`. `admin_delete_decision` removes a decision but not these; use `reset` to
+  erase the names in them.
+
 #### Decisions over MCP
 
 | Tool | Arguments (bold = required) |
 |---|---|
 | `record_decision` | **`outcome`**, `about`, `facts`, `rationale`, `decided_by`, `retry_authority`, `issue_retry_token`, `user_id` |
 | `retry_decision` | **`decision_id`**, **`outcome`**, **`actor`**, `facts`, `rationale`, `retry_token`, `user_id` |
+| `revoke_retry` | **`decision_id`**, **`reason`**, `revoked_by`, `user_id` |
 | `audit_decision` | **`decision_id`**, `user_id` |
 | `facts_known_at` | **`about`**, `known_at` (ISO date or time, UTC unless it has an offset; empty means now), `user_id` |
 
@@ -389,7 +447,10 @@ REST endpoints:
 - `POST /v1/decisions` -- record a decision: `outcome` (required), `about`, `facts`,
   `rationale`, `decided_by`, `retry_authority`, `issue_retry_token`
 - `POST /v1/decisions/{id}/retry` -- decide again: `outcome` and `actor` (required),
-  `retry_token`, `facts`, `rationale`. `403` without the authority or token
+  `retry_token`, `facts`, `rationale`. `403` without the authority or token, or once
+  revoked
+- `POST /v1/decisions/{id}/revoke` -- [stop all further retries](#revoking-retries):
+  `reason` (required), `revoked_by`
 - `GET /v1/decisions` -- newest first (`?about=&limit=`)
 - `GET /v1/decisions/{id}` -- one decision. `409` if the stored record was altered
 - `GET /v1/decisions/{id}/audit` -- the `decision_audit` report, revision chain included

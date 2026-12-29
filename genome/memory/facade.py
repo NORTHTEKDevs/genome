@@ -18,6 +18,7 @@ import numpy as np
 from genome.embeddings import EmbeddingProvider
 from genome.errors import MemoryNotFoundError, ScopeError, SynthesisError
 from genome.memory.cache import ResponseCache, ScopeEpochs
+from genome.memory.decision_integrity import UNSEARCHABLE_OPERATORS
 from genome.memory.extraction import (
     FactExtractor,
     IdentityExtractor,
@@ -932,7 +933,7 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
                 corpus = {
                     r.id: r.content
                     for r in in_scope_recs
-                    if r.id not in exclude
+                    if r.id not in exclude and r.operator not in UNSEARCHABLE_OPERATORS
                 }
                 dense_pairs = [(r.id, r.score) for r in dense_raw]
                 fused = HybridScorer().fuse(
@@ -1415,15 +1416,16 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
 
         WARNING: if both user_id and agent_id are None, this wipes every tenant.
 
-        This is the full erasure call: decision records, and the notes left by
-        `admin_delete_decision`, go too, although `update` and `delete` refuse to
+        This is the full erasure call: decision records, retry revocations, refused
+        retries and the notes left by `admin_delete_decision` go too, although `update` and `delete` refuse to
         touch them, and so do deleted facts kept for `facts_known_at`. A journal, if
         configured, keeps its own lines.
         """
         scope = {"user_id": user_id, "agent_id": agent_id}
-        # The lock keeps a concurrent delete from moving a fact into history after
-        # history was listed.
-        with self._fact_mutation_lock:
+        # The locks keep a concurrent delete from moving a fact into history after
+        # history was listed, and a concurrent retry, here or in another process, from
+        # saving a decision or a refusal that the listing missed.
+        with self._fact_mutation_lock, self.store.exclusive():
             records = [*self.store.list_by_scope(**scope), *self.store.list_retired(**scope)]
             for r in records:
                 self.store.delete(r.id)
@@ -1736,6 +1738,23 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
             user_id=user_id, agent_id=agent_id,
         )
 
+    def revoke_retry(
+        self, decision_id: str, *, reason: str, revoked_by: str | None = None,
+        user_id: str | None = None, agent_id: str | None = None,
+    ):
+        """Withdraw retry permission for good, for a decision and its whole chain.
+
+        `decision_id` is any decision in the chain. Decisions are not changed; a
+        signed `RetryRevocation` is stored and returned. Revoking again changes
+        nothing and returns the first one. `revoked_by` is recorded, not checked:
+        the application must decide who may call this.
+        """
+        from genome.memory.decisions import revoke_retry as _rr
+        return _rr(
+            self, decision_id, reason=reason, revoked_by=revoked_by,
+            user_id=user_id, agent_id=agent_id,
+        )
+
     def admin_delete_decision(
         self, decision_id: str, *, reason: str, deleted_by: str | None = None,
         user_id: str | None = None, agent_id: str | None = None,
@@ -1765,7 +1784,8 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         user_id: str | None = None, agent_id: str | None = None,
     ):
         """Record a new decision; original stays intact. Requires retry authority, and
-        the decision's `retry_token` if it was recorded with one."""
+        the decision's `retry_token` if it was recorded with one. A refusal is noted
+        for `decision_audit`."""
         from genome.memory.decisions import retry_decision as _rtd
         return _rtd(
             self, decision_id, outcome, actor=actor, retry_token=retry_token,

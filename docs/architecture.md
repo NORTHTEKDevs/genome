@@ -45,8 +45,9 @@ How genome is structured and why.
 | `genome.memory.graph` | `MemoryEdge`, relation constants |
 | `genome.memory.entities` | GraphRAG-style entity extraction |
 | `genome.memory.temporal` | Domain-time fact windows, late-fact splits, knowledge-time queries |
-| `genome.memory.decisions` | Immutable decision snapshots, retry authority and retry tokens |
+| `genome.memory.decisions` | Immutable decision snapshots, and retries of them |
 | `genome.memory.decision_integrity` | Decision signatures, and what they do and do not detect |
+| `genome.memory.retry_control` | Who may retry: the checks, revocation, and the record of refused retries |
 | `genome.memory.decision_audit` | The decision audit report |
 | `genome.memory.by_name` | Decision and fact calls by subject name, shared by the MCP and HTTP servers |
 | `genome.memory.repair` | Explicit repair of overlapping fact windows (`genome-repair`) |
