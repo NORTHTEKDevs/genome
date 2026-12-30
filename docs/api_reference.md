@@ -142,15 +142,16 @@ Relation constants: `SUPERSEDES`, `CONTRADICTS`, `DERIVED_FROM`, `RELATES_TO`, `
 | `repair_timelines(*, dry_run=True, user_id, agent_id, entity_id, fact_types, exclude_fact_types)` | Fix overlapping windows saved by 1.3.3 and earlier. Returns a `RepairReport`. See below. |
 | `facts_valid_at(entity_id, timestamp, ...)` | Facts true at a **domain** time, using everything the store knows now. |
 | `facts_known_at(entity_id, *, known_at, known_at_seq, valid_at, ...)` | Facts as the store **knew** them at a wall-clock instant or journal sequence. Pass exactly one of `known_at` or `known_at_seq`. Optional `valid_at` filters that reconstructed view to a domain time. Facts deleted since are included; erased ones are not. |
-| `record_decision(outcome, *, entity_id, valid_at, decided_by, retry_authority, issue_retry_token, revises, retry_token, fact_ids, ...)` | Immutable, signed snapshot of a decision and the facts it relied on. `fact_ids` must be facts in the same tenant and about the same entity. `revises=<id>` works like `retry_decision`, with `decided_by` as the actor: same checks, same errors. |
+| `record_decision(outcome, *, entity_id, valid_at, decided_by, retry_authority, issue_retry_token, issue_revoke_token, revises, retry_token, supersedes, revoke_token, fact_ids, ...)` | Immutable, signed snapshot of a decision and the facts it relied on. `fact_ids` must be facts in the same tenant and about the same entity. `revises=<id>` works like `retry_decision`, with `decided_by` as the actor: same checks, same errors. `supersedes=<id>` [replaces](#replacing-a-decision) a decision. |
 | `get_decision(decision_id, ...)` | Load the original snapshot. Later facts do not change it. Raises `DecisionIntegrityError` if it was altered. |
 | `list_decisions(*, entity_id, user_id, agent_id, limit)` | Decisions in scope, newest first. A retry names its original in `revises`. An altered record is listed with `integrity="invalid"` and none of its contents. |
 | `explain_decision(decision_id, *, revised=False, ...)` | Original evidence, or (`revised=True`) what is now known about the decision's own point in time. The record is unchanged either way. |
-| `retry_decision(decision_id, outcome, *, actor, retry_token, fact_ids, ...)` | New decision linked to the original. Only `retry_authority` may retry, with the [retry token](#retry-tokens) if there is one; anyone else gets `RetryAuthorityError`. The recommended way to revise a decision. |
-| `may_retry_decision(decision_id, *, actor, retry_token, user_id, agent_id) -> bool` | Whether `actor` may retry, with that token if one is needed. False outside the given scope. |
-| `revoke_retry(decision_id, *, reason, revoked_by, user_id, agent_id)` | Permanently stop retries of a decision and of every retry of it. Returns a `RetryRevocation`. [Details](#revoking-retries). |
-| `decision_audit(decision_id, ...) -> dict` | JSON-serializable report: a `summary` in plain sentences (for reading, not parsing), evidence, changes since, each agent's account, revision chain, [revoked and refused retries](#refused-retries), signature status. |
-| `admin_delete_decision(decision_id, *, reason, deleted_by, ...)` | Delete one decision and leave a signed record of who and why. |
+| `retry_decision(decision_id, outcome, *, actor, retry_token, fact_ids, ...)` | New decision linked to the original. Only `retry_authority` may retry, with the [retry token](#retry-tokens) if there is one; anyone else gets `RetryAuthorityError`. A decision can be [retried once](#one-retry-per-decision). The recommended way to revise a decision. |
+| `may_retry_decision(decision_id, *, actor, retry_token, user_id, agent_id) -> bool` | Whether `actor` may retry, with that token if one is needed. False outside the given scope, once it has been retried, and once its subject is deleted. |
+| `revoke_retry(decision_id, *, reason, revoked_by, revoke_token, user_id, agent_id)` | Permanently stop retries of a decision and of every retry of it. Returns a `RetryRevocation`. [Details](#revoking-retries). |
+| `decision_audit(decision_id, ...) -> dict` | JSON-serializable report: a `summary` in plain sentences (for reading, not parsing), evidence, changes since, each agent's account, revision chain, [revoked and refused retries](#refused-retries), `splits`, `supersedes` and `superseded_by`, signature status, and the [journal check](#checking-the-journal). Also takes the id of a deleted decision, or of its deletion note, and then `deletion` says who deleted it and why. |
+| `admin_delete_decision(decision_id, *, reason, deleted_by, ...)` | **Permanently** delete one decision with its evidence, and leave a signed note of who and why. Other decisions in the chain keep their own copies. |
+| `verify_journal() -> JournalCheck` | Whether the store still matches its journal. [Details](#checking-the-journal). |
 
 #### Deleting and erasing
 
@@ -166,8 +167,12 @@ Relation constants: `SUPERSEDES`, `CONTRADICTS`, `DERIVED_FROM`, `RELATES_TO`, `
   `recorded_at` and interval history. From that instant on, the fact is unknown.
 - `erase` works on a fact or entity that was already deleted. Erasing an entity also
   erases facts of it that were deleted earlier.
-- `erase` does not reach copies: the evidence inside decision records (use
-  `admin_delete_decision` or `reset`), the memory a fact was extracted from, or a
+- **Erasing a fact does not remove the copies in decision evidence.** Every decision that
+  relied on it still shows it. Use `admin_delete_decision` on each of them, or `reset`; MCP
+  `forget(erase=true)` names them. One value cannot be blanked out: the record would have
+  to be signed again, and then its signature would no longer show that the evidence is what
+  the decision was based on.
+- `erase` does not reach the memory a fact was extracted from either, or a
   journal file, which is append-only. `facts_known_at` does not read erased facts back
   out of a journal, but `replay_journal` can. Destroy the journal if it must go too.
 - Only facts and entities have a history. Any other memory is deleted outright.
@@ -175,6 +180,22 @@ Relation constants: `SUPERSEDES`, `CONTRADICTS`, `DERIVED_FROM`, `RELATES_TO`, `
   cited fact that was deleted with its `removed_at`, or None if it was erased.
 - History is kept in the `retired_memories` table and is not pruned automatically.
   Facts deleted by 1.3.3 and earlier were not kept.
+
+#### One retry per decision
+
+A decision can be retried once, so a chain has one latest answer. To change the outcome
+again, retry the retry.
+
+- A second retry raises `RetryAuthorityError` with `reason == "already_retried"`, is saved
+  as a refusal, and carries the id to retry instead in `latest_decision_id` and the message.
+- This also holds for `record_decision(revises=...)`, between threads, and between processes
+  sharing a SQLite or Postgres database.
+- A deleted retry still counts. Use `supersedes` if the latest decision was deleted.
+- A chain split by an earlier release stays readable. `splits` in the audit lists each
+  decision with more than one retry, `summary` says so, and so does
+  `audit_decision(about=...)` over MCP.
+- Once the subject (`entity_id`) is deleted, a retry is refused with
+  `reason == "subject_deleted"`. Record a new decision instead.
 
 #### Retry tokens
 
@@ -186,7 +207,10 @@ Relation constants: `SUPERSEDES`, `CONTRADICTS`, `DERIVED_FROM`, `RELATES_TO`, `
   **and** act as `retry_authority` if one was named. With no name set, the token alone
   is enough.
 - A retry keeps the same token: the new decision needs it too. It cannot be changed or
-  added later, and a lost token cannot be recovered; record a new decision instead.
+  added later, and a lost token cannot be recovered; [replace](#replacing-a-decision) the
+  decision instead.
+- A token pasted into an outcome, rationale, reason or name is stored as `[retry token]` or
+  `[revoke token]`, and audits hide any that an earlier release stored.
 - Only a SHA-256 hash is stored, as `retry_token_hash` in the signed metadata. MCP,
   HTTP, `decision_audit` and `DecisionRecord` report `requires_retry_token` and never
   the hash. Code holding the `Memory` object can read it from the raw record.
@@ -205,20 +229,46 @@ m.revoke_retry(decision.id, reason="case closed", revoked_by="legal")
   `may_retry_decision` is False.
 - The revocation is a signed record of its own. No decision is changed.
 - It is permanent. Calling it again changes nothing and returns the first revocation,
-  with its original reason and author. If a new choice is needed, record a new decision.
+  with its original reason and author. If a new choice is needed,
+  [replace](#replacing-a-decision) the decision.
+- **To limit who may revoke, record the decision with `issue_revoke_token=True`.** The secret
+  is returned once, in `revoke_token`. `revoke_retry` and `supersedes` then need it for every
+  decision in the chain, and raise `RetryAuthorityError` (`missing_revoke_token` or
+  `wrong_revoke_token`) without it. It is separate from the retry token, and neither works
+  as the other. Only its hash is stored; APIs report `requires_revoke_token`.
 - A retry that is under way when permission is revoked is refused. The check and the
   write are one transaction on SQLite and Postgres, so this also holds between
   processes that share a database. A custom `MemoryStore` needs to implement
   `exclusive()` for that; without it, it holds within one `Memory` object.
   Upgrade every process that shares the database: earlier releases do not check
   revocations.
-- **Your application decides who may revoke.** GENOME checks that the decision is in the
-  `user_id`/`agent_id` given, and records `revoked_by` without checking it. Over HTTP,
-  anyone with the API key can revoke; over MCP, any client of the server can. If your
-  end users reach either one, authenticate them first and set `revoked_by` yourself.
+- **Without a revoke token, your application decides who may revoke.** GENOME checks that
+  the decision is in the `user_id`/`agent_id` given, and records `revoked_by` without
+  checking it. Over HTTP, anyone with the API key can revoke; over MCP, any client of the
+  server can. If your end users reach either one, authenticate them first and set
+  `revoked_by` yourself. The same goes for `admin_delete_decision`, which takes no token.
 - A chain with an altered record in it raises `DecisionIntegrityError` for a retry or a
   revocation. Altering the revocation itself does not restore permission, but deleting
-  its row from the database file does; a keyed journal and `verify_journal` show that.
+  its row from the database file does. With a keyed [journal](#checking-the-journal), the
+  audit of the decision then says so.
+
+#### Replacing a decision
+
+```python
+m.record_decision("refund half", supersedes=old.id, revoke_token=token,
+                  retry_authority="manager")
+```
+
+- Use it when a decision cannot be retried: it is final, revoked, its token is lost, or its
+  subject is gone. If it can be retried, `retry_decision` is the better call.
+- In one step it permanently stops retries of the whole old chain and links both sides. The
+  audit of the new decision shows `supersedes`, the audit of the old one `superseded_by`.
+- The new decision starts a chain of its own, with its own retry authority and tokens.
+- `revoke_token` is needed if the old chain has one, even when it is already revoked. An
+  existing revocation is kept as it was.
+- Both decisions must be in the same `user_id`/`agent_id`.
+- A chain has one replacement. A second raises `RetryAuthorityError` with
+  `reason == "already_superseded"` and names the current one in `latest_decision_id`.
 
 #### Refused retries
 
@@ -236,11 +286,12 @@ through, and appears in the audit of every decision in the chain:
 ```
 
 - `reason` is `not_granted` (nobody may retry this decision), `wrong_actor`,
-  `missing_token`, `wrong_token` or `revoked`. `actor` is what the caller claimed, cut to
+  `missing_token`, `wrong_token`, `revoked`, `already_retried` or `subject_deleted`. `actor` is what the caller claimed, cut to
   200 characters. The token is never stored, and neither is its hash.
 - The first 20 refusals of a chain are saved as separate signed records. Later ones raise
   the count in one further record, which stops at 1000 (`count_is_capped`). The first are
   kept rather than the latest, so an attempt cannot be pushed out by repeating it.
+- Only retries are noted, not refused revocations or replacements.
 - Asking with `may_retry_decision` is not an attempt. Neither is a decision outside the
   caller's scope, which is reported as not found.
 - The caller gets the same error whether or not the note could be saved.
@@ -253,10 +304,11 @@ through, and appears in the audit of every decision in the chain:
 
 | Tool | Arguments (bold = required) |
 |---|---|
-| `record_decision` | **`outcome`**, `about`, `facts`, `rationale`, `decided_by`, `retry_authority`, `issue_retry_token`, `user_id` |
+| `record_decision` | **`outcome`**, `about`, `facts`, `rationale`, `decided_by`, `retry_authority`, `issue_retry_token`, `issue_revoke_token`, `supersedes`, `revoke_token`, `user_id` |
 | `retry_decision` | **`decision_id`**, **`outcome`**, **`actor`**, `facts`, `rationale`, `retry_token`, `user_id` |
-| `revoke_retry` | **`decision_id`**, **`reason`**, `revoked_by`, `user_id` |
-| `audit_decision` | `decision_id` to explain one decision, or `about` to list a subject's; `user_id` |
+| `revoke_retry` | **`decision_id`**, **`reason`**, `revoked_by`, `revoke_token`, `user_id` |
+| `audit_decision` | `decision_id` to explain one decision, deleted ones included, or `about` to list a subject's; `user_id` |
+| `admin_delete_decision` | **`decision_id`**, **`reason`**, `deleted_by`, `user_id`. Permanent |
 | `facts_known_at` | **`about`**, `known_at` (ISO date or time, UTC unless it has an offset; empty means now), `user_id` |
 
 `about` names the entity, found or created in the user's scope. `facts` is a flat
@@ -288,8 +340,34 @@ Keep the key outside the database. The MCP and HTTP servers read it from
 
 The record id names its protection (`dec_hmac_...`, `dec_sha_...`), so removing the
 signature from a signed record is detected too. Deleting a whole record from the
-database file is not; a keyed journal and `verify_journal` cover that. There is no
+database file is not; a keyed [journal](#checking-the-journal) covers that. There is no
 key rotation: records verify only with `decision_key` or the journal's key.
+
+#### Checking the journal
+
+`Memory(journal=path, journal_key=<bytes>)` writes down every change to the store. The MCP
+and HTTP servers read `GENOME_JOURNAL` and `GENOME_JOURNAL_KEY`. `verify_journal()` replays
+it, without loading a model, and compares the result with the store:
+
+| `status` | Meaning |
+|---|---|
+| `verified` | The journal is unbroken and the store matches it. |
+| `failed` | The journal was altered, or records were changed or removed outside GENOME. A crash in the middle of a write can also cause it. |
+| `inconclusive` | Both are empty, the journal's oldest lines date from before lines were chained, or the store was being written to during every attempt. |
+| `not_configured` | There is no journal. |
+
+`detail` explains it; `missing`, `changed` and `unexpected` count the records that differ,
+over all tenants. `decision_audit` runs the same check and returns it as `journal`, with the
+records of that decision's own chain in `affected`. If it fails, `summary` says so.
+
+- **It reports, it does not block.** If someone deletes a revocation from the database file,
+  the audit warns, but a retry can succeed. Check before relying on a decision that matters.
+- Without a key, someone who can write to the journal can recompute it.
+- Cutting lines off the end of the journal and removing the same records from the database
+  is not detected. Keep a copy of the journal elsewhere if that matters.
+- Start the journal with a new store. One added to an existing store reports `failed`,
+  because it never saw the earlier records.
+- It reads the whole journal each time, so an audit gets slower as the journal grows.
 
 #### Repairing old timelines
 
@@ -428,6 +506,9 @@ Environment variables:
 - `GENOME_API_KEY`: if set, required in `X-API-Key` header
 - `GENOME_DECISION_KEY`: if set, signs decision records. Decisions signed with it
   cannot be read without it.
+- `GENOME_JOURNAL`: path of a file that records every change, which audits and
+  `/v1/journal/verify` [check the store against](#checking-the-journal)
+- `GENOME_JOURNAL_KEY`: if set, makes that file unforgeable. An error without `GENOME_JOURNAL`.
 - `GENOME_RECALL_MIN_TRUST`: arms the memory firewall. An integer trust tier
   (`0`=web, `1`=tool, `2`=agent, `3`=user, `4`=system); memories below it are
   held out of `/v1/search` and readable only through `/v1/search/quarantined`.
@@ -449,22 +530,27 @@ REST endpoints:
 - `DELETE /v1/edges/{id}` -- unlink
 - `GET /v1/memories/{id}/related` -- fetch linked memories
 - `POST /v1/decisions` -- record a decision: `outcome` (required), `about`, `facts`,
-  `rationale`, `decided_by`, `retry_authority`, `issue_retry_token`
+  `rationale`, `decided_by`, `retry_authority`, `issue_retry_token`, `issue_revoke_token`,
+  `supersedes`, `revoke_token`
 - `POST /v1/decisions/{id}/retry` -- decide again: `outcome` and `actor` (required),
-  `retry_token`, `facts`, `rationale`. `403` without the authority or token, or once
-  revoked
+  `retry_token`, `facts`, `rationale`. `403` without the authority or token, once
+  revoked, already retried, or when the subject was deleted
 - `POST /v1/decisions/{id}/revoke` -- [stop all further retries](#revoking-retries):
-  `reason` (required), `revoked_by`
+  `reason` (required), `revoked_by`, `revoke_token`
+- `POST /v1/decisions/{id}/delete` -- **permanently delete** a decision with its evidence:
+  `reason` (required), `deleted_by`. Returns the signed note that stays
 - `GET /v1/decisions` -- newest first (`?about=&limit=`)
 - `GET /v1/decisions/{id}` -- one decision. `409` if the stored record was altered
 - `GET /v1/decisions/{id}/audit` -- the `decision_audit` report: a plain-language `summary`, then
-  the detail, revision chain included
+  the detail, revision chain included. Works for a deleted decision too
+- `GET /v1/journal/verify` -- the [journal check](#checking-the-journal). `200` whatever the
+  result: read `status`. Covers every tenant, so it takes no scope
 - `GET /v1/facts` -- facts on file about `?about=` or `?entity_id=`, as of `known_at`
   (Unix seconds, default now), optionally only those true at `valid_at`
 - `DELETE /v1/scope` -- reset scope (`?user_id=&agent_id=`)
 - `GET /v1/count` -- count in scope
 
-The decision and fact endpoints take `user_id` and `agent_id` like the others, in the
+The other decision and fact endpoints take `user_id` and `agent_id` like the others, in the
 body of a POST and the query of a GET. `about` finds only subjects recorded with exactly
 the same pair.
 

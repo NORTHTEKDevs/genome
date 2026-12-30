@@ -47,10 +47,12 @@ How genome is structured and why.
 | `genome.memory.temporal` | Domain-time fact windows, late-fact splits, knowledge-time queries |
 | `genome.memory.decisions` | Immutable decision snapshots, and retries of them |
 | `genome.memory.decision_integrity` | Decision signatures, and what they do and do not detect |
-| `genome.memory.retry_control` | Who may retry: the checks, revocation, and the record of refused retries |
-| `genome.memory.decision_audit` | The decision audit report |
+| `genome.memory.decision_tokens` | Retry and revoke tokens: making, hashing, and hiding them in text |
+| `genome.memory.retry_control` | Who may retry or replace a decision: the checks, one retry each, revocation, and the record of refused retries |
+| `genome.memory.decision_audit` | The decision audit report, deleted decisions and the journal check included |
 | `genome.memory.decision_summary` | Decisions in plain sentences, for the audit `summary` and the MCP tools |
 | `genome.memory.by_name` | Decision and fact calls by subject name, shared by the MCP and HTTP servers |
+| `genome.journal` | Record of every change, replay, and the check of a store against it |
 | `genome.memory.repair` | Explicit repair of overlapping fact windows (`genome-repair`) |
 | `genome.memory.belief` | Bi-temporal ingest, as-of answering, `explain_belief` |
 | `genome.memory.raptor` | RAPTOR hierarchical summarization |
