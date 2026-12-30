@@ -85,6 +85,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `getDecision`, `auditDecision`, `factsKnownAt`, and `erase` on `delete`.
 - `GENOME_DECISION_KEY` signs decision records in the MCP and HTTP servers, which had
   no way to set a key.
+- **Revoke tokens.** `record_decision(..., issue_revoke_token=True)` returns a second secret
+  once, in `revoke_token`. `revoke_retry`, and replacing the decision, then need it. Only a
+  hash is stored. Decisions without one can be revoked as before.
+- **Decisions can be replaced.** `record_decision(..., supersedes=<id>)` stops retries of the
+  old decision's whole chain and links the two, in one step. Both audits and summaries show
+  it. For a decision that is final, revoked, or whose retry token is lost.
+- **`decision_audit` checks the journal**, if there is one, and its `summary` says so when the
+  check fails, so a revocation deleted from the database file is noticed. The check alone is
+  `Memory.verify_journal()`, `GET /v1/journal/verify` and TypeScript `verifyJournal`.
+  `GENOME_JOURNAL` and `GENOME_JOURNAL_KEY` turn the journal on in the MCP and HTTP servers.
+- **`admin_delete_decision` over MCP, HTTP** (`POST /v1/decisions/{id}/delete`) **and
+  TypeScript** (`adminDeleteDecision`). It is permanent.
+- `decision_audit` accepts the id of a deleted decision or of its deletion note.
+- MCP `forget(erase=true)` names the decisions that still hold a copy of what it erased.
 - **Decisions over MCP**: `record_decision`, `retry_decision` and
   `audit_decision`. Evidence is given in plain words (`about="order 1042"`,
   `facts={"status": "damaged"}`), so no entity or fact ids are needed. Each tool
@@ -95,6 +109,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **A decision could be retried twice**, leaving two contradicting outcomes that the audit
+  did not point out. Now the second retry is refused, also between processes, and the error
+  names the latest decision. Splits already stored are reported in the audit, its summary
+  and `audit_decision(about=...)`.
+- **A decision could be retried after its subject was deleted.** That is now refused, and
+  the refusal is saved.
+- **A token pasted into a decision's text was stored and shown.** It is now replaced by a
+  placeholder, and hidden in audits of older records.
+- **A keyed journal could be forged without its key.** Removing the `line_hash` of one line
+  made `verify_journal` skip every line after it. Such a line now fails the check with a key,
+  and anywhere but at the start of an old journal without one.
+- A change that was rolled back stayed in the journal, so `verify_journal` failed from then
+  on. It is now cancelled there.
+- HTTP `422` replies from the decision endpoints no longer repeat the request, which could
+  hold a token.
+- The README said a decision without a `retry_authority` is final. It is not if it has a
+  retry token: whoever holds that may retry.
 - `decision_audit` no longer fails when a linked decision was altered to have an
   unreadable date. It is shown as altered, like any other.
 - **Decision records could be lost or rewritten** by consolidation, conflict
@@ -125,6 +156,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- **Documented: erasing a fact does not remove the copies in decision evidence.** Delete the
+  decision with `admin_delete_decision`, or `reset` the user.
+- `verify_journal` replays without computing embeddings, so it needs no model.
 - **Deleting an entity now removes its facts.** They used to stay behind: absent from
   timelines, since the entity was gone, but still returned by search. Facts left by
   earlier deletes are not touched.

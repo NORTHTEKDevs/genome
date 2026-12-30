@@ -121,10 +121,10 @@ def test_recall_says_what_a_decision_is_about_and_whether_it_can_be_retried(mem)
         for line in server.recall("decision", limit=20).splitlines() if "decision_id" in line
     }
     assert 'about "order 1042"' in lines[first]
-    assert "may be retried by: manager" in lines[first]
+    assert "may be retried by: nobody (it was already retried" in lines[first]
     assert "about" not in lines[final] and "nobody" in lines[final]
     [retry] = [line for i, line in lines.items() if i not in {first, final}]
-    assert f"a retry of {first}" in retry
+    assert f"a retry of {first}" in retry and "may be retried by: manager" in retry
     server.revoke_retry(first, reason="closed")
     assert "may be retried by: nobody (" in server.recall("approve refund")
 
@@ -146,7 +146,8 @@ def test_decisions_are_listed_by_subject_newest_first(mem):
     assert listing.index("deny refund") < listing.index("approve refund")
     assert "ship it" not in listing
     assert f"a retry of {first}" in listing and "later retried as dec_" in listing
-    assert listing.count("may be retried by: manager") == 2
+    assert listing.count("may be retried by: manager") == 1
+    assert "nobody (it was already retried" in listing and "WARNING" not in listing
 
 
 def test_a_long_history_is_cut_and_says_so(mem):
@@ -211,6 +212,8 @@ def _refused(kind: str) -> str:
     decision_id, _ = _record(**grant)
     if kind == "revoked":
         server.revoke_retry(decision_id, reason="closed")
+    if kind == "already_retried":
+        server.retry_decision(decision_id, "hold", actor="manager")
     return server.retry_decision(
         decision_id, "deny",
         actor="eve" if kind == "wrong_actor" else "manager",
@@ -224,6 +227,7 @@ def _refused(kind: str) -> str:
     ("missing_token", "retry_token"),
     ("wrong_token", "wrong retry token"),
     ("revoked", "permanently revoked"),
+    ("already_retried", "the latest decision in its chain is dec_"),
 ])
 def test_a_refusal_says_why_and_what_to_do_instead(mem, kind, says):
     reply = _refused(kind)
@@ -251,7 +255,8 @@ def test_a_retry_after_the_subject_is_gone_is_not_promised(mem):
     mem.delete(mem.list_entities(user_id="default")[0].id)
     assert "may be retried by: nobody (" in server.audit_decision(about="order 1042")
     reply = server.retry_decision(decision_id, "deny", actor="manager")
-    assert reply.startswith("Decision not retried") and "record a new decision" in reply.lower()
+    assert reply.startswith("Retry refused") and "record a new decision" in reply.lower()
+    assert "supersedes" in reply
 
 
 def test_revoking_says_it_is_permanent_and_when_it_was_already_done(mem):
@@ -285,3 +290,110 @@ def test_no_facts_at_a_past_moment_mentions_the_ones_on_file_now(mem):
     assert past.startswith("No facts were on file") and "are 1 on file now" in past
     never = server.facts_known_at("order 9999")
     assert "on file now" not in never and "name" in never
+
+
+# Revoke tokens, replacements and deletions
+
+
+def _revoke_token(reply: str) -> str:
+    return re.search(r"grv_\S+", reply).group(0)
+
+
+def test_a_revoke_token_is_shown_once_and_then_required(mem):
+    decision_id, reply = _record(
+        retry_authority="manager", issue_retry_token=True, issue_revoke_token=True
+    )
+    retry, revoke = _token(reply), _revoke_token(reply)
+    refused = server.revoke_retry(decision_id, reason=f"because {retry}", revoke_token=retry)
+    assert refused.startswith("Retry permission not revoked: wrong revoke token")
+    later = [
+        refused,
+        server.revoke_retry(decision_id, reason="x"),
+        server.retry_decision(
+            decision_id, "deny", actor="manager", retry_token=retry, rationale=f"{retry} {revoke}"
+        ),
+        server.record_decision("new", supersedes=decision_id),
+        server.revoke_retry(decision_id, reason=f"leaked {retry} {revoke}", revoke_token=revoke),
+        server.audit_decision(decision_id),
+        server.audit_decision(about="order 1042"),
+        server.recall("deny"),
+    ]
+    for text in later:
+        assert retry not in text and revoke not in text
+    assert "can only be stopped with its revoke token" in later[1]
+    assert later[3].startswith("Decision not recorded")
+    assert "now permanently revoked" in later[4] and "[revoke token]" in later[4]
+
+
+def test_a_replacement_is_explained_and_listed(mem):
+    old, _ = _record(retry_authority="manager")
+    new, reply = _record("deny refund", supersedes=f" {old} ")
+    assert f"replaces: {old}, which can no longer be retried" in reply
+    listing = server.audit_decision(about="order 1042")
+    assert f"replaces {old}" in listing and f"later replaced by {new}" in listing
+    refused = server.retry_decision(old, "x", actor="manager")
+    assert f"replaced by decision {new}" in refused
+    assert server.record_decision("x", supersedes=old).startswith("Decision not recorded")
+    unknown = server.record_decision("x", supersedes="dec_nope")
+    assert unknown.startswith("Decision not recorded. No decision 'dec_nope'")
+    others = server.record_decision("x", supersedes=new, user_id="bob")
+    assert "No decision" in others and "deny" not in others
+
+
+def test_a_split_is_flagged_in_the_listing(mem):
+    from tests.test_decision_chain_rules import _old_retry
+
+    first, _ = _record(retry_authority="manager")
+    server.retry_decision(first, "left", actor="manager")
+    right = _old_retry(mem, mem.get_decision(first), "right")
+    listing = server.audit_decision(about="order 1042")
+    assert f"WARNING: {first} was retried 2 times" in listing and right.id in listing
+
+
+def test_deleting_a_decision_says_what_is_left_and_stays_auditable(mem):
+    first, _ = _record(facts={"status": "SECRET"}, retry_authority="manager")
+    server.retry_decision(first, "deny refund", actor="manager")
+    assert server.admin_delete_decision(first, reason="x", user_id="bob").startswith("No decision")
+    assert "not deleted" in server.admin_delete_decision(first, reason=" ")
+    reply = server.admin_delete_decision(first, reason="privacy request", deleted_by="Dana")
+    assert "permanently deleted" in reply and "1 linked decision was kept" in reply
+    note = re.search(r"deletion note: (\S+)", reply).group(1)
+    for record_id in (first, note):
+        report = json.loads(server.audit_decision(record_id))
+        assert report["deletion"]["deleted_by"] == "Dana" and report["decision"] is None
+    assert server.audit_decision(note, user_id="bob").startswith("No decision")
+    assert "deleted decision" in server.recall("decision record deleted", limit=20)
+
+
+def test_the_delete_tool_warns_that_it_is_permanent():
+    [tool] = [t for t in _tools() if t.name == "admin_delete_decision"]
+    assert "PERMANENTLY" in tool.description and "DESTRUCTIVE" in tool.description
+
+
+def test_erasing_a_fact_names_the_decisions_that_still_quote_it(mem):
+    decision_id, _ = _record(facts={"status": "damaged"})
+    bobs, _ = _record(facts={"status": "damaged"}, user_id="bob")
+    [fact] = [r for r in mem.list_all(user_id="default") if r.operator == "entity_fact"]
+    reply = server.forget(fact.content, erase=True, min_score=-1)
+    assert reply.startswith("Erased") and decision_id in reply
+    assert "admin_delete_decision" in reply and bobs not in reply
+    server.remember("likes tea")
+    assert "admin_delete_decision" not in server.forget("likes tea", erase=True)
+
+
+def test_forget_hides_tokens_and_names_every_decision_with_a_copy(mem):
+    entity = mem.find_or_create_entity("order 77", user_id="default")
+    fact = mem.record_fact(entity.id, "status", "damaged", user_id="default")
+    cited = mem.record_decision("approve", fact_ids=[fact.id], user_id="default")
+    assert cited.entity_id is None
+    reply = server.forget("order 77", min_score=-1.0, erase=True)
+    if reply.startswith("Erased: order 77") or "with the" in reply:
+        assert cited.id in reply
+    else:
+        pytest.fail(reply)
+    token = "grt_" + "a" * 43
+    old = mem.store.get(cited.id)
+    mem.store.update(old.id, content=f"decision: {token}")
+    mem.store.delete(entity.id)
+    reply = server.forget("something else", min_score=1.1)
+    assert reply.startswith("Not forgetting") and token not in reply and "[retry token]" in reply

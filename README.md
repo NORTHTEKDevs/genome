@@ -161,7 +161,7 @@ paths. [Details ↓](#use-it-as-an-mcp-server-fully-local-memory-for-any-agent)
 
 Tools the agent gets: **`remember`**, **`recall`**, **`forget`**, **`reset_memories`**,
 **`record_decision`**, **`retry_decision`**, **`revoke_retry`**, **`audit_decision`**,
-**`facts_known_at`**.
+**`admin_delete_decision`**, **`facts_known_at`**.
 Memories persist locally in `~/.genome/memories.db`. [Full MCP details ↓](#use-it-as-an-mcp-server-fully-local-memory-for-any-agent)
 
 ## GENOME vs Mem0 at a glance
@@ -273,12 +273,17 @@ LLM-ingest memory system cannot do in principle:
   every current query, while `facts_known_at` still shows it for the time before. No
   journal is needed. `delete(fact_id, erase=True)` and `reset(user_id=...)` keep
   nothing ([which call does what](./docs/api_reference.md#deleting-and-erasing)).
+  **One exception: a decision keeps its own copy of the facts it relied on, even after
+  you erase them.** To remove that copy, delete the decision with
+  `admin_delete_decision(decision_id, reason=...)`, which is permanent, or `reset` the user.
 
 - **Decisions you can audit.** Consolidation, `forget`, `update` and `delete`
   leave decision records alone, and `decision_audit()` reports the original
   evidence, what has changed since, each agent's account, and every retry. Pass a
   key to sign them; without one, a deliberate rewrite of the database file is not
-  detectable. `reset(user_id=...)` erases a user completely, decisions included.
+  detectable. Add a [journal](./docs/api_reference.md#checking-the-journal) and the audit
+  also says when a record was deleted from the file. `reset(user_id=...)` erases a user
+  completely, decisions included.
   Agents get the same features [over MCP](#decisions-over-mcp).
 
   ```python
@@ -292,8 +297,11 @@ LLM-ingest memory system cannot do in principle:
   decision = m.record_decision("approve refund", retry_authority="manager",
                                issue_retry_token=True)
   token = decision.retry_token      # returned once; only a hash is stored
-  m.retry_decision(decision.id, "deny refund", actor="manager", retry_token=token)
+  retry = m.retry_decision(decision.id, "deny refund", actor="manager", retry_token=token)
   ```
+
+  Each decision can be retried once, so there is always one current answer. To change it
+  again, retry the latest one; a second retry of the first is refused and names it.
 
 - **Retries you can stop.** One call withdraws the permission for a decision and every
   retry of it, for good, even from someone holding the token. The audit shows who
@@ -302,6 +310,15 @@ LLM-ingest memory system cannot do in principle:
   ```python
   m.revoke_retry(decision.id, reason="case closed", revoked_by="legal")
   m.decision_audit(decision.id)["refused_retries"]
+  ```
+
+  Record with `issue_revoke_token=True` and stopping retries needs a secret of its own.
+
+- **Decisions you can replace.** When a decision can no longer be retried, record the new
+  one with `supersedes`. That stops retries of the old one and links the two in both audits:
+
+  ```python
+  m.record_decision("refund half", supersedes=decision.id, retry_authority="manager")
   ```
 
 - **A neutral benchmark harness** (`benchmarks/neutral/`): run GENOME, Mem0, and a
@@ -416,7 +433,7 @@ Settings > Developer > Edit Config) and restart the app.
 Tools the agent gets: **`remember`** (store a fact/preference, local + 0 LLM), **`recall`**
 (semantic search), **`forget`** (delete the memory matching a query; `erase=true` keeps no
 history), **`reset_memories`** (erase everything stored for a user, decisions included), and
-[five decision and history tools](#decisions-over-mcp).
+[six decision and history tools](#decisions-over-mcp).
 Memories persist in `~/.genome/memories.db` (override with the
 `GENOME_MCP_DB` env var). Run standalone with `genome-mcp` or `python -m genome.mcp.server`.
 
@@ -424,11 +441,12 @@ Memories persist in `~/.genome/memories.db` (override with the
 
 | Tool | What it does |
 |---|---|
-| `record_decision(outcome, about, facts, rationale, decided_by, retry_authority, issue_retry_token)` | Save a decision and the facts behind it. Only `outcome` is required. Returns a `decision_id`, and a `retry_token` if asked. |
-| `retry_decision(decision_id, outcome, actor, facts, rationale, retry_token)` | Decide again. Only the decision's `retry_authority` may, with its token if it has one; the original is kept. |
-| `revoke_retry(decision_id, reason, revoked_by)` | Permanently stop retries of a decision and of every retry of it. |
+| `record_decision(outcome, about, facts, rationale, decided_by, retry_authority, issue_retry_token, issue_revoke_token, supersedes, revoke_token)` | Save a decision and the facts behind it. Only `outcome` is required. Returns a `decision_id`, and any token asked for. `supersedes` names an earlier decision this one replaces. |
+| `retry_decision(decision_id, outcome, actor, facts, rationale, retry_token)` | Decide again, once per decision. Only the decision's `retry_authority` may, with its token if it has one; the original is kept. |
+| `revoke_retry(decision_id, reason, revoked_by, revoke_token)` | Permanently stop retries of a decision and of every retry of it. |
 | `audit_decision(about)` | Find decisions: every one about something, newest first, with its id and who may retry it. |
-| `audit_decision(decision_id)` | Explain one: a plain-language `summary`, then a JSON report with the original evidence, what has changed since, who disagrees, every retry, and any that were stopped or refused. |
+| `audit_decision(decision_id)` | Explain one: a plain-language `summary`, then a JSON report with the original evidence, what has changed since, who disagrees, every retry, and any that were stopped or refused. Works for a deleted decision too. |
+| `admin_delete_decision(decision_id, reason, deleted_by)` | **Permanently delete** one decision and the evidence in it. A signed note of who and why stays. |
 | `facts_known_at(about, known_at)` | The facts on file about something, now or at a past date, including ones forgotten since. |
 
 ```text
@@ -450,16 +468,24 @@ The server explains this flow to the agent when it connects, so you can ask in y
    clients that show MCP prompts, `review_decisions` asks for the same thing in one step.
 2. **"Approve the refund, and record why. Only Dana may change it."** It calls
    `record_decision` with `retry_authority="Dana"`. Name that person now: it cannot be added
-   later, and without it the decision is final. The reply gives the `decision_id`.
+   later. With neither a `retry_authority` nor `issue_retry_token`, the decision is final;
+   with only the token, whoever holds it may retry. The reply gives the `decision_id`.
 3. **"Why did we do that?"** `audit_decision(decision_id=...)` starts with a `summary`: what was
    decided, by whom and when, what has changed since, and who may still change it.
 4. **"Dana wants to deny it instead."** `retry_decision` records a new decision and keeps the
-   first one. A refused retry says who may do it, and what to do instead.
+   first one. Each decision can be retried once; to change it again, retry the latest. A
+   refused retry says who may do it, and what to do instead.
 5. **"Case closed, no more changes."** `revoke_retry` is permanent, for that decision and every
    retry of it. Nobody can undo it.
+6. **"We have to decide that one again after all."** `record_decision(supersedes=...)` makes a
+   new decision that replaces it, and both audits show the link.
+7. **"A customer wants their data gone."** `forget(erase=true)` removes a fact but **not** the
+   copies inside decisions; the reply names the decisions that still have one.
+   `admin_delete_decision` removes a decision for good, and `reset_memories` everything.
 
 Use the same subject name each time ("order 1042", capital letters do not matter). If you asked
-for a `retry_token`, save it yourself: it is shown once and cannot be recovered.
+for a `retry_token` or `revoke_token`, save it yourself: it is shown once and cannot be
+recovered. A token pasted into a decision's text is replaced by a placeholder.
 
 Each tool also takes `user_id` and never sees another user's decisions. `recall` shows the
 `decision_id` of any decision it finds, what it is about, and who may retry it. `forget` will not delete a decision;
@@ -467,8 +493,14 @@ Each tool also takes `user_id` and never sees another user's decisions. `recall`
 the client's word, so these checks guard against mistakes, not against a hostile client. For
 retries, `issue_retry_token=true` closes that gap: the token appears once in the reply, so
 keep it away from agents that should not retry. Any client of the server can call
-`revoke_retry`: it can only take permission away, but it cannot be undone, so remove the
-tool in your client if an agent should not have it. Set `GENOME_DECISION_KEY` to sign decisions.
+`revoke_retry`, which cannot be undone, unless the decision was recorded with
+`issue_revoke_token=true`. Any client can also call `admin_delete_decision`, which has no
+token, so remove that tool in your client if an agent should not have it.
+
+Set `GENOME_DECISION_KEY` to sign decisions. Set `GENOME_JOURNAL` to a file path, and
+`GENOME_JOURNAL_KEY`, and every audit also checks the database against a record of all
+changes and warns if anything was altered or deleted behind GENOME's back. Start the journal
+with a new database; one added later cannot vouch for what was already there.
 
 ## Run it as an HTTP API
 
@@ -509,6 +541,7 @@ curl -X POST localhost:8080/v1/decisions/DECISION_ID/retry \
   -d '{"outcome": "deny refund", "actor": "manager", "retry_token": "grt_...", "user_id": "u1"}'
 
 curl 'localhost:8080/v1/decisions/DECISION_ID/audit?user_id=u1'
+curl localhost:8080/v1/journal/verify
 curl 'localhost:8080/v1/facts?about=order+1042&known_at=1796083200&user_id=u1'
 ```
 

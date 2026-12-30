@@ -88,8 +88,10 @@ const decision = await mem.recordDecision({
   facts: { status: "damaged" },
   retryAuthority: "manager",
   issueRetryToken: true, // every retry then needs decision.retry_token, returned only here
+  issueRevokeToken: true, // and stopping retries needs decision.revoke_token
   userId: "alice",
 });
+// Once per decision. To change it again, retry the latest one.
 await mem.retryDecision(decision.id, {
   outcome: "deny refund",
   actor: "manager",
@@ -97,8 +99,24 @@ await mem.retryDecision(decision.id, {
   userId: "alice",
 });
 // Stop all further retries, even with the token. Permanent.
-await mem.revokeRetry(decision.id, { reason: "case closed", revokedBy: "legal", userId: "alice" });
+await mem.revokeRetry(decision.id, {
+  reason: "case closed",
+  revokedBy: "legal",
+  revokeToken: decision.revoke_token!,
+  userId: "alice",
+});
+// Replace a decision that can no longer be retried
+await mem.recordDecision({
+  outcome: "refund half",
+  about: "order 1042",
+  supersedes: decision.id,
+  revokeToken: decision.revoke_token!,
+  userId: "alice",
+});
 const audit = await mem.auditDecision(decision.id, { userId: "alice" });
+
+// Permanent: removes the decision and the evidence in it. Erasing a fact does not.
+await mem.adminDeleteDecision(decision.id, { reason: "privacy request", userId: "alice" });
 
 // What was on file about the order at that moment, including facts deleted since
 await mem.factsKnownAt({ about: "order 1042", knownAt: decision.known_at, userId: "alice" });
@@ -133,9 +151,11 @@ All methods are async. Full type definitions ship with the package.
 | `mem.link({ fromId, toId, relation, weight?, metadata? })` | `POST /v1/edges` |
 | `mem.unlink(edgeId)` | `DELETE /v1/edges/:id` |
 | `mem.related(id, { relation?, direction?, userId?, agentId? })` | `GET /v1/memories/:id/related` |
-| `mem.recordDecision({ outcome, about?, facts?, issueRetryToken?, ... })` | `POST /v1/decisions` |
+| `mem.recordDecision({ outcome, about?, facts?, issueRetryToken?, issueRevokeToken?, supersedes?, ... })` | `POST /v1/decisions` |
 | `mem.retryDecision(id, { outcome, actor, retryToken?, ... })` | `POST /v1/decisions/:id/retry` |
-| `mem.revokeRetry(id, { reason, revokedBy?, userId?, agentId? })` | `POST /v1/decisions/:id/revoke` |
+| `mem.revokeRetry(id, { reason, revokedBy?, revokeToken?, userId?, agentId? })` | `POST /v1/decisions/:id/revoke` |
+| `mem.adminDeleteDecision(id, { reason, deletedBy?, userId?, agentId? })` | `POST /v1/decisions/:id/delete` |
+| `mem.verifyJournal()` | `GET /v1/journal/verify` |
 | `mem.listDecisions({ about?, limit?, userId?, agentId? })` | `GET /v1/decisions` |
 | `mem.getDecision(id, { userId?, agentId? })` | `GET /v1/decisions/:id` |
 | `mem.auditDecision(id, { userId?, agentId? })` | `GET /v1/decisions/:id/audit` |

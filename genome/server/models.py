@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from genome.memory.decisions import decision_to_dict, public_metadata
+from genome.memory.decisions import decision_to_dict, public_content, public_metadata
 
 try:
     from pydantic import BaseModel, ConfigDict, Field
@@ -94,7 +94,7 @@ class RecordOut(BaseModel):
     def from_record(cls, r) -> RecordOut:
         return cls(
             id=r.id,
-            content=r.content,
+            content=public_content(r),
             user_id=r.user_id,
             agent_id=r.agent_id,
             created_at=r.created_at,
@@ -115,7 +115,8 @@ class SearchHit(BaseModel):
     @classmethod
     def from_result(cls, r) -> SearchHit:
         return cls(
-            id=r.id, content=r.content, score=r.score, metadata=public_metadata(r.record)
+            id=r.id, content=public_content(r.record), score=r.score,
+            metadata=public_metadata(r.record),
         )
 
 
@@ -128,6 +129,11 @@ class RecordDecisionRequest(BaseModel):
     decided_by: str | None = Field(default=None, max_length=_MAX_ID_LEN)
     retry_authority: str | None = Field(default=None, max_length=_MAX_ID_LEN)
     issue_retry_token: bool = False
+    issue_revoke_token: bool = False
+    supersedes: str | None = Field(default=None, max_length=_MAX_ID_LEN)
+    """An earlier decision this one replaces; its retries are revoked."""
+    revoke_token: str | None = Field(default=None, max_length=_MAX_ID_LEN)
+    """The token of the decision named in ``supersedes``, if it has one."""
     user_id: str | None = Field(default=None, max_length=_MAX_ID_LEN)
     agent_id: str | None = Field(default=None, max_length=_MAX_ID_LEN)
 
@@ -145,6 +151,7 @@ class RetryDecisionRequest(BaseModel):
 class RevokeRetryRequest(BaseModel):
     reason: str = Field(..., min_length=1, max_length=_MAX_NOTE_LEN)
     revoked_by: str | None = Field(default=None, max_length=_MAX_ID_LEN)
+    revoke_token: str | None = Field(default=None, max_length=_MAX_ID_LEN)
     user_id: str | None = Field(default=None, max_length=_MAX_ID_LEN)
     agent_id: str | None = Field(default=None, max_length=_MAX_ID_LEN)
 
@@ -158,6 +165,35 @@ class RetryRevocationOut(BaseModel):
     reason: str
     revoked_by: str | None
     revoked_at: float
+
+
+class DeleteDecisionRequest(BaseModel):
+    reason: str = Field(..., min_length=1, max_length=_MAX_NOTE_LEN)
+    deleted_by: str | None = Field(default=None, max_length=_MAX_ID_LEN)
+    user_id: str | None = Field(default=None, max_length=_MAX_ID_LEN)
+    agent_id: str | None = Field(default=None, max_length=_MAX_ID_LEN)
+
+
+class DecisionDeletionOut(BaseModel):
+    """The note left in place of a deleted decision."""
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    decision_id: str
+    reason: str
+    deleted_by: str | None
+    deleted_at: float
+
+
+class JournalCheckOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    status: str
+    """``verified``, ``failed``, ``inconclusive`` or ``not_configured``."""
+    detail: str
+    missing: int
+    changed: int
+    unexpected: int
 
 
 class EvidenceOut(BaseModel):
@@ -179,12 +215,14 @@ class DecisionOut(BaseModel):
     decided_by: str | None
     retry_authority: str | None
     requires_retry_token: bool
+    requires_revoke_token: bool
     entity_id: str | None
     valid_at: float | None
     known_at: float
     facts: list[EvidenceOut]
     rationale: str | None
     revises: str | None
+    supersedes: str | None
     user_id: str | None
     agent_id: str | None
     integrity: str
@@ -195,8 +233,9 @@ class DecisionOut(BaseModel):
 
 
 class RecordedDecisionOut(DecisionOut):
-    """The answer to recording a decision: the only one that carries a retry token."""
+    """The answer to recording a decision: the only one that carries its tokens."""
     retry_token: str | None
+    revoke_token: str | None
 
 
 class FactOut(BaseModel):

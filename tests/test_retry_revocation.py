@@ -62,7 +62,7 @@ def _refusals(mem, decision_id):
 @pytest.mark.parametrize("revoked", [0, 1, 2])
 def test_revoking_any_decision_stops_retries_of_the_whole_chain(mem, revoked):
     chain = _chain(mem)
-    assert mem.may_retry_decision(chain[0].id, actor="boss")
+    assert mem.may_retry_decision(chain[2].id, actor="boss")
     revocation = mem.revoke_retry(chain[revoked].id, reason="case closed", revoked_by="legal")
     assert revocation.decision_id == chain[0].id
     assert (revocation.reason, revocation.revoked_by) == ("case closed", "legal")

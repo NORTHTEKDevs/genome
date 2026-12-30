@@ -19,6 +19,9 @@ Env vars:
                                 serves only direct loopback clients (not proxied).
 - GENOME_DECISION_KEY        -- if set, signs decision records (HMAC-SHA256). Keep it:
                                 decisions signed with it cannot be read without it
+- GENOME_JOURNAL             -- if set, a file recording every change to the store. Audits
+                                and GET /v1/journal/verify check the store against it
+- GENOME_JOURNAL_KEY         -- if set, makes the journal unforgeable (HMAC-SHA256). Keep it
 - GENOME_REQUIRE_SCOPE       -- set to "1" to require user_id/agent_id on every data
                                 operation and disable the global (all-tenant) reset.
                                 Enforces per-tenant isolation at the API boundary.
@@ -59,6 +62,7 @@ except ImportError:  # pragma: no cover - create_app raises a friendly error fir
 
 import genome
 from genome.errors import MemoryNotFoundError
+from genome.journal import journal_from_env
 from genome.memory.by_name import (
     decisions_about,
     facts_known_about,
@@ -78,12 +82,15 @@ from genome.server.models import (
     AddRequest,
     ClearedResponse,
     CountResponse,
+    DecisionDeletionOut,
     DecisionOut,
+    DeleteDecisionRequest,
     DeleteResponse,
     EdgeResponse,
     ErrorsResponse,
     FactOut,
     HealthResponse,
+    JournalCheckOut,
     LinkRequest,
     MetricsSnapshot,
     RecordDecisionRequest,
@@ -209,12 +216,14 @@ def _build_memory_from_env() -> Memory:
             cache_size=cache_size,
             trust_policy=trust_policy,
             decision_key=decision_key_from_env(),
+            **journal_from_env(),
         )
     return Memory(
         storage=storage,
         cache_size=cache_size,
         trust_policy=trust_policy,
         decision_key=decision_key_from_env(),
+        **journal_from_env(),
     )
 
 
@@ -305,6 +314,8 @@ def create_app(memory: Memory | None = None):
     """Create the FastAPI app. Accepts an optional pre-built Memory for testing."""
     _require_fastapi()
     from fastapi import Depends, FastAPI, Header, HTTPException, Query
+    from fastapi.encoders import jsonable_encoder
+    from fastapi.exceptions import RequestValidationError
     from fastapi.responses import JSONResponse
 
     # Lazy memory: wrap in a box so the first request builds it and subsequent
@@ -382,6 +393,14 @@ def create_app(memory: Memory | None = None):
             exc, tags={"path": request.url.path, "method": request.method},
         )
         return JSONResponse(status_code=500, content={"detail": "internal error"})
+
+    @app.exception_handler(RequestValidationError)
+    async def _refuse_malformed_request(request, exc):  # type: ignore[no-untyped-def]
+        """FastAPI's own reply repeats the body, which can hold a retry or revoke token."""
+        errors = exc.errors()
+        if request.url.path.startswith("/v1/decisions"):
+            errors = [{k: v for k, v in e.items() if k not in {"input", "ctx"}} for e in errors]
+        return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
 
     @app.exception_handler(DecisionProtectedError)
     async def _refuse_decision_change(request, exc):  # type: ignore[no-untyped-def]
@@ -690,14 +709,21 @@ def create_app(memory: Memory | None = None):
 
         `facts` need `about`, and are also remembered as currently true. With
         `issue_retry_token`, the answer carries a `retry_token` that every retry must
-        present. It is returned this once; only a hash is stored.
+        present, and with `issue_revoke_token` a `revoke_token` that `/revoke` must. Each
+        is returned this once; only a hash is stored.
+
+        `supersedes` replaces an earlier decision that cannot be retried: retries of it
+        end for good, and the audits of both show the link. If it was recorded with a
+        revoke token, pass that as `revoke_token`, or the answer is 403.
         """
         _require_scope(req.user_id, req.agent_id)
         with _decision_errors():
             decision = record_decision_about(_memory(), **req.model_dump())
         response.headers["Cache-Control"] = "no-store"
         return RecordedDecisionOut.from_decision(
-            decision, retry_token=decision.retry_token
+            decision,
+            retry_token=decision.retry_token,
+            revoke_token=decision.revoke_token,
         )
 
     @app.get(
@@ -752,8 +778,9 @@ def create_app(memory: Memory | None = None):
         agent_id: str | None = Query(default=None, max_length=_MAX_ID_LEN),
     ) -> dict[str, Any]:
         """Explain a decision: its evidence, what has changed since, who disagrees,
-        its full revision chain, revoked and refused retries, and whether the record
-        is intact."""
+        its full revision chain, what it replaced or was replaced by, revoked and refused
+        retries, and whether the record is intact and the journal agrees. Also takes the
+        id of a deleted decision or of its deletion note."""
         _require_scope(user_id, agent_id)
         with _decision_errors():
             return _memory().decision_audit(
@@ -769,7 +796,8 @@ def create_app(memory: Memory | None = None):
 
         403 unless `actor` is the original's `retry_authority` (when it names one) and
         `retry_token` is right (when one was issued), and always once retry permission
-        was revoked. A refusal saves nothing but a note of the attempt for the audit.
+        was revoked, the subject was deleted, or this decision was already retried. In
+        that last case the detail names the decision to retry instead. A refusal saves nothing but a note of the attempt for the audit.
         """
         _require_scope(req.user_id, req.agent_id)
         with _decision_errors():
@@ -786,13 +814,44 @@ def create_app(memory: Memory | None = None):
         """Withdraw retry permission for good, for a decision and every retry of it.
 
         `decision_id` is any decision in the chain. Revoking again changes nothing and
-        returns the first revocation. Anyone with the API key may call this, and
-        `revoked_by` is recorded as given: check who is asking before you forward it.
+        returns the first revocation. 403 without the right `revoke_token` when the
+        decision was recorded with one. Otherwise anyone with the API key may call this,
+        and `revoked_by` is recorded as given: check who is asking before you forward it.
         """
         _require_scope(req.user_id, req.agent_id)
         with _decision_errors():
             revocation = _memory().revoke_retry(decision_id, **req.model_dump())
         return RetryRevocationOut.model_validate(revocation)
+
+    @app.post(
+        "/v1/decisions/{decision_id}/delete", response_model=DecisionDeletionOut,
+        dependencies=[Depends(require_api_key)],
+    )
+    def delete_decision(decision_id: str, req: DeleteDecisionRequest):
+        """PERMANENTLY delete one decision, with the evidence copied into it.
+
+        There is no undo. A signed note stays, with `reason` and `deleted_by`, and the
+        audit still finds it by the decision's id. Retries of the decision are kept, each
+        with its own copy of the evidence. Anyone with the API key may call this, and
+        `deleted_by` is recorded as given: check who is asking before you forward it.
+        """
+        _require_scope(req.user_id, req.agent_id)
+        with _decision_errors():
+            deletion = _memory().admin_delete_decision(decision_id, **req.model_dump())
+        return DecisionDeletionOut.model_validate(deletion)
+
+    @app.get(
+        "/v1/journal/verify", response_model=JournalCheckOut,
+        dependencies=[Depends(require_api_key)],
+    )
+    def verify_journal():
+        """Whether the journal is unbroken and the store still matches it.
+
+        `status` is `verified`, `failed`, `inconclusive` or `not_configured`; the answer
+        is 200 for all of them. Covers the whole store, every tenant included, and
+        replays the whole journal.
+        """
+        return JournalCheckOut.model_validate(_memory().verify_journal())
 
     @app.get(
         "/v1/facts", response_model=list[FactOut],

@@ -12,6 +12,8 @@ Storage: `$GENOME_MCP_DB` if set, else `~/.genome/memories.db` (created on first
 Run:     `genome-mcp`  (stdio transport)  or  `python -m genome.mcp.server`
 Config:  `genome-mcp --print-config` prints the client config for this install
 Signing: `$GENOME_DECISION_KEY`, if set, signs decision records (HMAC-SHA256)
+Journal: `$GENOME_JOURNAL`, if set, is a file recording every change, which audits are
+         checked against; `$GENOME_JOURNAL_KEY`, if set, makes it unforgeable
 """
 # No `from __future__ import annotations` in this module: mcp 1.7-1.13 call
 # issubclass() on every tool parameter's annotation, the strings that import
@@ -42,9 +44,12 @@ except ImportError:  # mcp 1.x
 
 from genome import Memory, __version__
 from genome.errors import MemoryNotFoundError
+from genome.journal import journal_from_env
 from genome.mcp.decision_replies import (
     INSTRUCTIONS,
     decisions_listed,
+    deleted_decision,
+    evidence_copies,
     explained,
     no_decision,
     recall_details,
@@ -59,9 +64,11 @@ from genome.memory.by_name import (
 from genome.memory.decision_integrity import decision_key_from_env
 from genome.memory.decision_summary import readable_time
 from genome.memory.decisions import (
+    DECISION_DELETION_OPERATOR,
     DECISION_OPERATOR,
     PROTECTED_DECISION_OPERATORS,
     RetryAuthorityError,
+    public_content,
 )
 from genome.memory.entities import ENTITY_OPERATOR
 from genome.memory.retry_control import retry_blocker
@@ -112,7 +119,9 @@ def memory() -> Memory:
     """Lazily open the persistent local store (local embedder, no network)."""
     global _mem
     if _mem is None:
-        _mem = Memory(storage=_db_path(), decision_key=decision_key_from_env())
+        _mem = Memory(
+            storage=_db_path(), decision_key=decision_key_from_env(), **journal_from_env()
+        )
     return _mem
 
 
@@ -156,7 +165,7 @@ def recall(
     if not hits:
         return f"No relevant memories found for '{query}' (user={user_id})."
     lines = [
-        f"- {h.content}  (relevance {h.score:.2f}"
+        f"- {public_content(h.record)}  (relevance {h.score:.2f}"
         + (f", {recall_details(memory(), h.record)})"
            if h.record.operator == DECISION_OPERATOR else ")")
         for h in hits
@@ -165,6 +174,11 @@ def recall(
         lines.append(
             "Next: pass a decision's id to audit_decision to explain it, and to see "
             "whether a newer decision replaced it."
+        )
+    if any(h.record.operator == DECISION_DELETION_OPERATOR for h in hits):
+        lines.append(
+            "Next: audit_decision also takes the id of a deleted decision, and shows who "
+            "deleted it and why."
         )
     return "\n".join(lines)
 
@@ -191,7 +205,8 @@ def forget(
     )] = 0.5,
     erase: Annotated[bool, Field(
         description="Remove it permanently, keeping no history. Also finds facts that were "
-        "forgotten earlier. Decision records keep their copy of a fact."
+        "forgotten earlier. It does NOT remove the copies inside decisions that relied on "
+        "the fact; the reply names those decisions."
     )] = False,
 ) -> str:
     """Delete the single memory most relevant to `query`, if it is relevant enough.
@@ -207,7 +222,8 @@ def forget(
 
     A forgotten fact no longer shows up in recall, but facts_known_at still knows it
     was on file before. Forgetting the subject of facts forgets those facts too. For
-    a privacy request use `erase`, or reset_memories to erase the user completely.
+    a privacy request use `erase`, then admin_delete_decision for each decision that
+    still quotes the fact, or reset_memories to erase the user completely.
     """
     query = (query or "").strip()
     if not query:
@@ -223,7 +239,7 @@ def forget(
     if top.score < min_score:
         return (
             f"Not forgetting: the closest memory to '{query}' scored only "
-            f"{top.score:.2f} (min_score {min_score:.2f}): {top.content}. "
+            f"{top.score:.2f} (min_score {min_score:.2f}): {public_content(top.record)}. "
             "Sharpen the query so it names that memory, or if this is the one "
             "meant, call forget again with a lower min_score."
         )
@@ -233,7 +249,16 @@ def forget(
             f"decision record ({top.id}), and nothing else was deleted. If another "
             "memory was meant, sharpen the query so it names that one."
         )
-    facts = 0
+    facts, erased = 0, {top.id}
+    if erase and top.record.operator == ENTITY_OPERATOR:
+        store = memory().store
+        erased |= {
+            rec.id for rec in (
+                *store.list_by_operator({FACT_OPERATOR}, user_id=user_id, agent_id=None),
+                *store.list_retired(user_id=user_id),
+            )
+            if rec.metadata.get("entity_id") == top.id
+        }
     if top.record.operator == ENTITY_OPERATOR:
         facts = len(memory().entity_timeline(top.id, user_id=user_id))
     if not memory().delete(top.id, erase=erase, user_id=user_id):
@@ -248,6 +273,7 @@ def forget(
                 ". Another record with the same text is still in history; repeat this "
                 "call to erase it too"
             )
+        reply += evidence_copies(memory(), top.record, erased)
     elif top.record.operator in {ENTITY_OPERATOR, FACT_OPERATOR}:
         reply += ". facts_known_at still shows it for earlier times; erase=true removes that too"
     return reply
@@ -295,13 +321,27 @@ def record_decision(
         description="Also require a secret for every retry, because a name can be claimed by "
         "anyone. The secret is in the reply, once. Give it only to whoever may retry."
     )] = False,
+    issue_revoke_token: Annotated[bool, Field(
+        description="Also require a second secret before anyone can stop retries of this "
+        "decision with revoke_retry, or replace it. It is in the reply, once."
+    )] = False,
+    supersedes: Annotated[str, Field(
+        description="The decision_id of an earlier decision this one replaces, when that one "
+        "cannot be retried. Permanently ends retries of it and of every decision linked to "
+        "it. To change a decision that can be retried, use retry_decision."
+    )] = "",
+    revoke_token: Annotated[str, Field(
+        description="Only with supersedes: the revoke_token of the decision being replaced, "
+        "if it was recorded with one."
+    )] = "",
     user_id: UserId = "default",
 ) -> str:
     """Record a decision permanently, with the facts it was based on.
 
     Use this, not remember, when a choice may need explaining later. The record cannot
-    be edited, and later facts do not change its evidence. The reply has the
-    decision_id, says who may retry the decision, and what to do next.
+    be edited, and later facts do not change its evidence. It keeps its own copy of
+    those facts, even if they are erased later. The reply has the decision_id, says who
+    may retry the decision, and what to do next.
     """
     try:
         decision = record_decision_about(
@@ -313,8 +353,13 @@ def record_decision(
             decided_by=decided_by,
             retry_authority=retry_authority,
             issue_retry_token=issue_retry_token,
+            issue_revoke_token=issue_revoke_token,
+            supersedes=supersedes,
+            revoke_token=revoke_token,
             user_id=user_id,
         )
+    except MemoryNotFoundError:
+        return f"Decision not recorded. {no_decision(supersedes.strip(), user_id)}"
     except ValueError as exc:  # GenomeError is a ValueError
         return f"Decision not recorded: {explained(exc)}"
     return saved_decision(memory(), decision, "Decision recorded")
@@ -346,7 +391,8 @@ def retry_decision(
     """Change a decision: record a new one linked to the original, which is kept.
 
     Only the decision's retry_authority may, with its retry_token if one was issued,
-    and nobody can after revoke_retry. A refusal changes nothing, says why and what to
+    and nobody can after revoke_retry. Each decision can be retried once: to change it
+    again, retry the newest one, which the refusal names. A refusal changes nothing, says why and what to
     do instead, and is shown by audit_decision. Never pass a name you are not acting
     for to get past one.
     """
@@ -378,12 +424,17 @@ def revoke_retry(
     revoked_by: Annotated[str, Field(
         description="Who asked for it: a person's or agent's name."
     )] = "",
+    revoke_token: Annotated[str, Field(
+        description="The secret issued with the first decision by issue_revoke_token, if "
+        "there was one. Not the retry_token."
+    )] = "",
     user_id: UserId = "default",
 ) -> str:
     """PERMANENTLY stop a decision from being changed. This can never be undone.
 
     Applies to the original decision and every retry of it, whichever one is named,
     and even to someone who has the retry_token. The decisions themselves are kept.
+    A decision recorded with a revoke_token cannot be revoked without it.
     Only do this when the user, or whoever is responsible for the decision, asks.
     """
     decision_id = decision_id.strip()
@@ -394,6 +445,7 @@ def revoke_retry(
             decision_id,
             reason=reason.strip(),
             revoked_by=revoked_by.strip() or None,
+            revoke_token=revoke_token.strip() or None,
             user_id=user_id,
         )
     except MemoryNotFoundError:
@@ -407,14 +459,51 @@ def revoke_retry(
         + (f" by {revocation.revoked_by}" if revocation.revoked_by else "")
         + f": {revocation.reason}\n"
         "Next: the decisions are kept, and audit_decision still explains them. If a new "
-        "choice is needed, use record_decision."
+        "choice is needed, use record_decision with supersedes."
     )
+
+
+@mcp.tool()
+def admin_delete_decision(
+    decision_id: DecisionId,
+    reason: Annotated[str, Field(
+        description="Why it must be deleted. Kept in the note, so leave private details out."
+    )],
+    deleted_by: Annotated[str, Field(
+        description="Who asked for it: a person's or agent's name."
+    )] = "",
+    user_id: UserId = "default",
+) -> str:
+    """PERMANENTLY delete one decision, with the evidence stored in it. DESTRUCTIVE.
+
+    There is no undo. This is for a privacy request or a record made by mistake, never
+    for changing a decision (use retry_decision) or stopping retries (use revoke_retry).
+    Only do this when the user, or whoever is responsible for the records, asks.
+
+    Its outcome, rationale and evidence are removed. A signed note stays, with who
+    deleted it and why. Other decisions linked to it are kept, each with its own copy of
+    the evidence; the reply names them.
+    """
+    decision_id = decision_id.strip()
+    try:
+        deletion = memory().admin_delete_decision(
+            decision_id,
+            reason=reason.strip(),
+            deleted_by=deleted_by.strip() or None,
+            user_id=user_id,
+        )
+    except MemoryNotFoundError:
+        return no_decision(decision_id, user_id)
+    except ValueError as exc:
+        return f"Decision not deleted: {explained(exc)}"
+    return deleted_decision(memory(), deletion, user_id)
 
 
 @mcp.tool()
 def audit_decision(
     decision_id: Annotated[str, Field(
-        description="The one decision to explain. Leave it empty to list decisions by about."
+        description="The one decision to explain; a deleted one, or its deletion note, works "
+        "too. Leave it empty to list decisions by about."
     )] = "",
     user_id: UserId = "default",
     about: Annotated[str, Field(
@@ -433,8 +522,12 @@ def audit_decision(
     (outcome, rationale and original evidence),
     `changes` (how that evidence reads with what is known now), `agents` (who
     believed what, and where they disagree), `revision_chain` (every retry),
+    `splits` (decisions that were retried twice, so their retries may contradict each
+    other), `supersedes` and `superseded_by` (what it replaced, or was replaced by),
     `retry_revocation` and `refused_retries` (whether retries were stopped, and who
-    was refused) and `integrity` (whether the record still matches its signature).
+    was refused), `deletion` (who deleted it and why), `integrity` (whether the record
+    still matches its signature) and `journal` (whether records were removed from or
+    changed in the database). Tell the user about any WARNING in `summary`.
     Times are readable in `summary` and Unix seconds in the detail.
     """
     decision_id = decision_id.strip()
@@ -581,11 +674,14 @@ def client_config() -> dict:
         }
     else:
         server = {"command": sys.executable, "args": ["-P", "-m", "genome.mcp.server"]}
-    db = os.environ.get("GENOME_MCP_DB")
-    if db:
-        # A client starts the server in its own working directory (often `/`),
-        # and without the variable unless the config carries it.
-        server["env"] = {"GENOME_MCP_DB": str(Path(db).expanduser().resolve())}
+    # A client starts the server in its own working directory (often `/`), and
+    # without these variables unless the config carries them.
+    paths = {
+        name: str(Path(value).expanduser().resolve())
+        for name in ("GENOME_MCP_DB", "GENOME_JOURNAL") if (value := os.environ.get(name))
+    }
+    if paths:
+        server["env"] = paths
     return {"mcpServers": {"genome": server}}
 
 
@@ -604,13 +700,17 @@ def main(argv: list[str] | None = None) -> None:
     args, unknown = parser.parse_known_args(argv)
     if args.print_config:
         print(json.dumps(client_config(), indent=2))
-        if os.environ.get("GENOME_DECISION_KEY"):
-            # Not printed into the config, which people paste into chats and issues.
-            print(
-                "genome-mcp: GENOME_DECISION_KEY is set here but left out of the config; "
-                "add it to `env` yourself, or decisions it signed cannot be read",
-                file=sys.stderr,
-            )
+        # Keys are not printed into the config, which people paste into chats and issues.
+        for name, without in (
+            ("GENOME_DECISION_KEY", "decisions it signed cannot be read"),
+            ("GENOME_JOURNAL_KEY", "the journal check in every audit fails"),
+        ):
+            if os.environ.get(name):
+                print(
+                    f"genome-mcp: {name} is set here but left out of the config; "
+                    f"add it to `env` yourself, or {without}",
+                    file=sys.stderr,
+                )
         return
     if unknown:
         print(f"genome-mcp: ignoring unknown arguments: {' '.join(unknown)}", file=sys.stderr)

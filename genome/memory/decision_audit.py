@@ -8,8 +8,12 @@ can go straight to ``json.dumps``. Top-level fields:
 - ``integrity``: whether the record still matches its signature. Unlike
   ``get_decision``, the audit does not raise on an altered record. It reports the
   contents next to an ``invalid`` status, because an auditor needs to see them.
-  A retry token appears only as ``requires_retry_token``; its hash is never shown.
+  Tokens appear only as ``requires_retry_token`` and ``requires_revoke_token``; their
+  hashes are never shown.
 - ``decision``: the stored decision, with its evidence snapshot in ``facts``.
+- ``deletion``: for a decision removed by ``admin_delete_decision``, the note left in
+  its place: who deleted it, when and why. ``integrity`` is then the note's. None for
+  any other decision.
 - ``changes``: how the evidence reads today at the decision's own point in time
   (``evaluated_at``), compared with the snapshot. ``has_changed`` is True when the
   evidence for that instant differs. A fact that has ended since, but still held at
@@ -19,12 +23,22 @@ can go straight to ``json.dumps``. Top-level fields:
   on which they disagree.
 - ``revision_chain``: the first decision and every retry of it, oldest first
   within each branch, including ones that were administratively deleted.
+- ``splits``: decisions in the chain that were retried more than once, with the ids of
+  those retries. Always empty for chains recorded since a second retry is refused.
+- ``supersedes``: the decision this chain replaced, or None. ``superseded_by``: the
+  decisions recorded to replace this chain, normally at most one. Both in the form of a
+  ``revision_chain`` entry.
 - ``retry_revocation``: who withdrew retry permission for the chain, when and why, or
   None.
 - ``refused_retries``: attempts to retry any decision in the chain that were refused.
   ``saved`` lists the first ones: which decision, the ``actor`` that was claimed, and
   the ``reason``. ``not_saved`` counts the rest, or is None; when ``count_is_capped``
   there were at least that many. See ``genome.memory.retry_control``.
+- ``journal``: whether the store still matches its journal, as in
+  ``Memory.verify_journal``. This is what notices a record that was removed from the
+  database file, such as a revocation. ``affected`` names the records of this chain
+  that are ``missing``, ``changed`` or ``unexpected``. The check replays the whole
+  journal, so with one configured an audit takes longer as the journal grows.
 
 # Copyright 2026 Northtek (FrostByte Digital LLC)
 # SPDX-License-Identifier: Apache-2.0
@@ -38,12 +52,15 @@ from dataclasses import asdict
 from typing import Any
 
 from genome.errors import MemoryNotFoundError
+from genome.journal import check_journal
 from genome.memory.decision_integrity import (
     DECISION_DELETION_OPERATOR,
     DECISION_OPERATOR,
+    PROTECTED_DECISION_OPERATORS,
     check_integrity,
 )
 from genome.memory.decision_summary import subject_name, summarize_audit
+from genome.memory.decision_tokens import RETRY_TOKEN_HASH_FIELD, redact_tokens
 from genome.memory.decisions import (
     DecisionRecord,
     FactSnapshot,
@@ -54,8 +71,12 @@ from genome.memory.decisions import (
     snapshot_to_dict,
 )
 from genome.memory.retry_control import (
-    RETRY_TOKEN_HASH_FIELD,
+    SUPERSEDES_FIELD,
+    SUPERSEDES_ROOT_FIELD,
+    decision_index,
+    in_scope,
     load_decision_record,
+    retries_by_decision,
     retry_blocker,
     retry_history,
 )
@@ -202,53 +223,89 @@ def _agents(
     }
 
 
-def _revision_chain(memory: Any, subject: MemoryRecord) -> list[dict[str, Any]]:
-    decisions: dict[str, MemoryRecord] = {}
-    deletions: dict[str, MemoryRecord] = {}
-    for rec in memory.store.list_by_scope(
-        user_id=subject.user_id, agent_id=subject.agent_id
-    ):
-        # list_by_scope(None) means "any tenant", not "the unscoped tenant".
-        if (rec.user_id, rec.agent_id) != (subject.user_id, subject.agent_id):
-            continue
-        if rec.operator == DECISION_OPERATOR:
-            decisions[rec.id] = rec
-        elif rec.operator == DECISION_DELETION_OPERATOR:
-            deletions[rec.metadata.get("decision_id", "")] = rec
-
+def _revision_chain(
+    memory: Any, subject_id: str, index: dict[str, MemoryRecord]
+) -> list[dict[str, Any]]:
     def parent_of(decision_id: str) -> str | None:
-        rec = decisions.get(decision_id) or deletions.get(decision_id)
-        return rec.metadata.get("revises") if rec is not None else None
-
-    children: dict[str, list[str]] = {}
-    for decision_id in {**deletions, **decisions}:
-        parent = parent_of(decision_id)
-        if parent is not None:
-            children.setdefault(parent, []).append(decision_id)
-
-    def when(decision_id: str) -> float:
-        rec = decisions.get(decision_id) or deletions[decision_id]
-        try:
-            return float(rec.metadata.get("decided_at") or rec.created_at)
-        except (TypeError, ValueError):  # altered; the entry's integrity says so
-            return rec.created_at
+        rec = index.get(decision_id)
+        parent = None if rec is None else rec.metadata.get("revises")
+        return parent if isinstance(parent, str) else None
 
     # `seen` guards both walks: altered records could form a cycle.
-    root, seen = subject.id, {subject.id}
+    root, seen = subject_id, {subject_id}
     while (parent := parent_of(root)) is not None and parent not in seen:
         root = parent
         seen.add(root)
 
+    retries = retries_by_decision(index)
     chain: list[dict[str, Any]] = []
     queue, seen = [root], {root}
     while queue:
         decision_id = queue.pop(0)
-        chain.append(_chain_entry(memory, decision_id, subject.id, decisions, deletions))
-        for child in sorted(children.get(decision_id, []), key=when):
+        chain.append(_chain_entry(memory, decision_id, subject_id, index))
+        for child in retries.get(decision_id, []):
             if child not in seen:
                 seen.add(child)
                 queue.append(child)
     return chain
+
+
+def _splits(chain: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The decisions in a chain that were retried more than once."""
+    retries: dict[str, list[str]] = {}
+    for entry in chain:
+        if isinstance(entry.get("revises"), str):
+            retries.setdefault(entry["revises"], []).append(entry["decision_id"])
+    return [
+        {"decision_id": decision_id, "retries": ids}
+        for decision_id, ids in retries.items() if len(ids) > 1
+    ]
+
+
+def _replacements(
+    memory: Any, chain: list[dict[str, Any]], index: dict[str, MemoryRecord]
+) -> dict[str, Any]:
+    """What this chain replaced, and what replaced it."""
+    root = chain[0]["decision_id"]
+    first = index.get(root)
+    replaced = None if first is None else first.metadata.get(SUPERSEDES_FIELD)
+    return {
+        "supersedes": (
+            _chain_entry(memory, replaced, None, index) if isinstance(replaced, str) else None
+        ),
+        "superseded_by": [
+            _chain_entry(memory, decision_id, None, index)
+            for decision_id, rec in index.items()
+            if rec.metadata.get(SUPERSEDES_ROOT_FIELD) == root
+        ],
+    }
+
+
+def _journal_report(
+    memory: Any, rec: MemoryRecord, chain: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """The journal check, with the differences that touch this chain.
+
+    The whole journal is checked, but only this chain's records are named: the others
+    can belong to another tenant.
+    """
+    check, differences = check_journal(memory)
+    ids = {entry["decision_id"] for entry in chain}
+    links = ("decision_id", "root_decision_id", "revises", SUPERSEDES_ROOT_FIELD)
+    return {
+        "status": check.status,
+        "detail": check.detail,
+        "affected": [
+            {"id": found["id"], "kind": found["operator"], "problem": problem}
+            for problem, found in differences
+            if (found["user_id"], found["agent_id"]) == (rec.user_id, rec.agent_id)
+            and found["operator"] in PROTECTED_DECISION_OPERATORS
+            and (
+                found["id"] in ids
+                or any(str(found["metadata"].get(link)) in ids for link in links)
+            )
+        ],
+    }
 
 
 def _was_authorized(parent: dict[str, Any], revision: dict[str, Any]) -> bool:
@@ -266,19 +323,18 @@ def _was_authorized(parent: dict[str, Any], revision: dict[str, Any]) -> bool:
 
 
 def _chain_entry(
-    memory: Any,
-    decision_id: str,
-    subject_id: str,
-    decisions: dict[str, MemoryRecord],
-    deletions: dict[str, MemoryRecord],
+    memory: Any, decision_id: str, subject_id: str | None, index: dict[str, MemoryRecord]
 ) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "decision_id": decision_id,
         "is_subject": decision_id == subject_id,
     }
-    if (rec := decisions.get(decision_id)) is not None:
+    rec = index.get(decision_id)
+    if rec is not None and rec.operator == DECISION_OPERATOR:
         meta = rec.metadata
-        parent = decisions.get(meta.get("revises") or "")
+        parent = index.get(str(meta.get("revises")))
+        if parent is not None and parent.operator != DECISION_OPERATOR:
+            parent = None
         return {
             **entry,
             "status": "recorded",
@@ -295,7 +351,7 @@ def _chain_entry(
             ),
             "integrity": asdict(check_integrity(memory, rec)),
         }
-    if (rec := deletions.get(decision_id)) is not None:
+    if rec is not None:
         meta = rec.metadata
         return {
             **entry,
@@ -309,6 +365,32 @@ def _chain_entry(
     return {**entry, "status": "not_found"}
 
 
+def _load_subject(
+    memory: Any, record_id: str, *, user_id: str | None, agent_id: str | None
+) -> MemoryRecord:
+    """The decision with this id, or the note left by its deletion.
+
+    The note is found by its own id too, since that is what a search returns.
+    """
+    rec = memory.store.get(record_id)
+    if rec is not None and rec.operator == DECISION_DELETION_OPERATOR:
+        if in_scope(rec, user_id, agent_id):
+            return rec
+        raise MemoryNotFoundError(record_id)
+    rec = load_decision_record(memory, record_id, user_id=user_id, agent_id=agent_id)
+    if rec is not None:
+        return rec
+    notes = [
+        note for note in memory.store.list_by_operator(
+            {DECISION_DELETION_OPERATOR}, user_id=user_id, agent_id=agent_id
+        )
+        if note.metadata.get("decision_id") == record_id
+    ]
+    if not notes:
+        raise MemoryNotFoundError(record_id)
+    return min(notes, key=lambda note: note.created_at)
+
+
 def decision_audit(
     memory: Any,
     decision_id: str,
@@ -318,45 +400,65 @@ def decision_audit(
 ) -> dict[str, Any]:
     """Report on one decision; the fields are described in the module docstring.
 
-    Raises MemoryNotFoundError if the decision does not exist or is outside the
+    ``decision_id`` may also be the id of a deleted decision or of its deletion note.
+    ``decision``, ``changes`` and ``agents`` are then None and ``deletion`` is set.
+
+    Raises MemoryNotFoundError if there is no such decision or it is outside the
     given scope. If a stored record is too damaged to read, ``decision``,
     ``changes`` and ``agents`` are None and ``integrity`` says why.
     """
-    rec = load_decision_record(
-        memory, decision_id, user_id=user_id, agent_id=agent_id
-    )
-    if rec is None:
-        raise MemoryNotFoundError(decision_id)
+    rec = _load_subject(memory, decision_id, user_id=user_id, agent_id=agent_id)
+    is_deleted = rec.operator == DECISION_DELETION_OPERATOR
+    subject_id = str(rec.metadata.get("decision_id")) if is_deleted else rec.id
     integrity = check_integrity(memory, rec)
-    chain = _revision_chain(memory, rec)
+    index = decision_index(memory, rec)
+    chain = _revision_chain(memory, subject_id, index)
     report: dict[str, Any] = {
         "summary": [],
         "report_version": 1,
         "generated_at": time.time(),
-        "decision_id": decision_id,
+        "decision_id": subject_id,
         "integrity": asdict(integrity),
         "decision": None,
+        "deletion": _deletion(rec) if is_deleted else None,
         "changes": None,
         "agents": None,
         "revision_chain": chain,
+        "splits": _splits(chain),
+        **_replacements(memory, chain, index),
         **retry_history(memory, rec, chain[0]["decision_id"]),
+        "journal": _journal_report(memory, rec, chain),
     }
-    try:
-        decision = decode_decision(rec, integrity=integrity.status)
-    except (KeyError, TypeError, ValueError):
-        if integrity.is_readable:
-            raise
-        report["summary"] = summarize_audit(report, about=None, blocker="unverified")
-        return report
-    instant = decision_instant(decision)
-    facts_now = _facts_now(memory, decision, instant)
-    report["decision"] = decision_to_dict(decision)
-    report["changes"] = _changes(memory, rec, decision, facts_now, instant)
-    report["agents"] = _agents(decision, facts_now, instant)
-    report["summary"] = summarize_audit(
-        report, about=subject_name(memory, rec), blocker=retry_blocker(memory, rec)
-    )
+    about, blocker = None, None
+    if not is_deleted:
+        try:
+            decision = decode_decision(rec, integrity=integrity.status)
+        except (KeyError, TypeError, ValueError):
+            if integrity.is_readable:
+                raise
+            blocker = "unverified"
+        else:
+            instant = decision_instant(decision)
+            facts_now = _facts_now(memory, decision, instant)
+            report["decision"] = decision_to_dict(decision)
+            report["changes"] = _changes(memory, rec, decision, facts_now, instant)
+            report["agents"] = _agents(decision, facts_now, instant)
+            about, blocker = subject_name(memory, rec), retry_blocker(memory, rec)
+    # Records from before tokens were redacted on the way in may still hold one.
+    report = redact_tokens(report)
+    report["summary"] = summarize_audit(report, about=about, blocker=blocker)
     return report
+
+
+def _deletion(note: MemoryRecord) -> dict[str, Any]:
+    meta = note.metadata
+    return {
+        "id": note.id,
+        **{
+            field: meta.get(field) for field in
+            ("decision_id", "reason", "deleted_by", "deleted_at", "integrity_at_deletion")
+        },
+    }
 
 
 __all__ = ["decision_audit"]

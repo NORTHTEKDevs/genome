@@ -365,6 +365,7 @@ class AsyncMemory:
     retry_decision = _in_thread(Memory.retry_decision)
     revoke_retry = _in_thread(Memory.revoke_retry)
     decision_audit = _in_thread(Memory.decision_audit)
+    verify_journal = _in_thread(Memory.verify_journal)
     admin_delete_decision = _in_thread(Memory.admin_delete_decision)
 
     # ---------- housekeeping (async) ----------

@@ -43,9 +43,13 @@ import hashlib
 import hmac
 import json
 import os
+import sqlite3
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -56,9 +60,10 @@ if sys.platform == "win32":
 else:
     import fcntl
 
+from genome.errors import ConfigError
 from genome.memory.graph import MemoryEdge
 from genome.memory.schema import MemoryRecord
-from genome.memory.store import MemoryStore
+from genome.memory.store import REMOVED_AT_KEY, MemoryStore
 from genome.observability import get_logger
 
 _log = get_logger("journal")
@@ -294,6 +299,33 @@ class Journal:
         return ops
 
 
+def _add_line(record: MemoryRecord) -> dict[str, Any]:
+    return {
+        "op": "add",
+        "id": record.id,
+        "content": record.content,
+        "user_id": record.user_id,
+        "agent_id": record.agent_id,
+        "created_at": record.created_at,
+        "parents": list(record.parents),
+        "operator": record.operator,
+        "metadata": record.metadata,
+    }
+
+
+def _edge_line(edge: MemoryEdge) -> dict[str, Any]:
+    return {
+        "op": "add_edge",
+        "id": edge.id,
+        "from_id": edge.from_id,
+        "to_id": edge.to_id,
+        "relation": edge.relation,
+        "weight": edge.weight,
+        "created_at": edge.created_at,
+        "metadata": edge.metadata,
+    }
+
+
 class JournalingStore(MemoryStore):
     """Wraps any MemoryStore and journals every mutation. Reads pass through.
 
@@ -316,28 +348,21 @@ class JournalingStore(MemoryStore):
     error. Deletes cascade over edges and have no exact inverse in the journal's
     vocabulary: a delete that raises after its line leaves the journal one line
     ahead, which ``verify_journal`` reports, exactly like a crash.
+
+    **When an ``exclusive`` block is rolled back**, lines that restore everything it
+    touched are written before its lock is released.
     """
 
     def __init__(self, inner: MemoryStore, journal: Journal) -> None:
         self.inner = inner
         self.journal = journal
+        self._block = threading.local()
 
     # -- mutations (journaled, write-ahead) ---------------------------------
 
     def add(self, record: MemoryRecord) -> MemoryRecord:
-        self.journal.append(
-            {
-                "op": "add",
-                "id": record.id,
-                "content": record.content,
-                "user_id": record.user_id,
-                "agent_id": record.agent_id,
-                "created_at": record.created_at,
-                "parents": list(record.parents),
-                "operator": record.operator,
-                "metadata": record.metadata,
-            }
-        )
+        self._remember(record.id)
+        self.journal.append(_add_line(record))
         try:
             return self.inner.add(record)
         except Exception:
@@ -364,6 +389,7 @@ class JournalingStore(MemoryStore):
         # (embedding is None) keeps the old embedding live, so replay must not
         # silently re-derive a different one.
         reembed = embedding is not None
+        self._remember(memory_id)
         self.journal.append(
             {
                 "op": "update",
@@ -392,6 +418,7 @@ class JournalingStore(MemoryStore):
     def delete(self, memory_id: str) -> bool:
         if self.inner.get(memory_id) is None and self.inner.get_retired(memory_id) is None:
             return False
+        self._remember(memory_id)
         self.journal.append({"op": "delete", "id": memory_id})
         return self.inner.delete(memory_id)
 
@@ -404,24 +431,15 @@ class JournalingStore(MemoryStore):
             return self.delete(memory_id)
         if self.inner.get(memory_id) is None:
             return False
+        self._remember(memory_id)
         # A delete line with one extra field, not a new op: releases that do not
         # know the field still replay the journal, as a plain delete.
         self.journal.append({"op": "delete", "id": memory_id, "removed_at": at})
         return self.inner.retire(memory_id, at=at)
 
     def add_edge(self, edge: MemoryEdge) -> MemoryEdge:
-        self.journal.append(
-            {
-                "op": "add_edge",
-                "id": edge.id,
-                "from_id": edge.from_id,
-                "to_id": edge.to_id,
-                "relation": edge.relation,
-                "weight": edge.weight,
-                "created_at": edge.created_at,
-                "metadata": edge.metadata,
-            }
-        )
+        self._remember_edges(edge.id)
+        self.journal.append(_edge_line(edge))
         try:
             return self.inner.add_edge(edge)
         except Exception:
@@ -432,17 +450,83 @@ class JournalingStore(MemoryStore):
     def delete_edge(self, edge_id: str) -> bool:
         if self.inner.get_edge(edge_id) is None:
             return False
+        self._remember_edges(edge_id)
         self.journal.append({"op": "delete_edge", "id": edge_id})
         return self.inner.delete_edge(edge_id)
 
     def delete_edges_touching(self, memory_id: str) -> int:
         if not (self.inner.edges_from(memory_id) or self.inner.edges_to(memory_id)):
             return 0
+        self._remember(memory_id)
         self.journal.append({"op": "delete_edges_touching", "id": memory_id})
         return self.inner.delete_edges_touching(memory_id)
 
-    def exclusive(self):
-        return self.inner.exclusive()
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        if (
+            getattr(self._block, "records", None) is not None
+            # A store that does not override this keeps the writes of a failed block.
+            or type(self.inner).exclusive is MemoryStore.exclusive
+        ):
+            with self.inner.exclusive():
+                yield
+            return
+        self._block.records, self._block.edges = {}, {}
+        try:
+            with self.inner.exclusive():
+                try:
+                    yield
+                except BaseException:
+                    # Before the lock is released: another process may be waiting to
+                    # write a record with the same id.
+                    self._cancel_block()
+                    raise
+        except BaseException:
+            self._cancel_block()  # does nothing unless it was the commit that failed
+            raise
+        finally:
+            self._block.records = self._block.edges = None
+
+    def _remember(self, memory_id: str) -> None:
+        """Note a record as it was before the open ``exclusive`` block first changed it."""
+        records = getattr(self._block, "records", None)
+        if records is None or memory_id in records:
+            return
+        records[memory_id] = (self.inner.get(memory_id), self.inner.get_retired(memory_id))
+        for edge in (*self.inner.edges_from(memory_id), *self.inner.edges_to(memory_id)):
+            self._block.edges.setdefault(edge.id, edge)
+
+    def _remember_edges(self, edge_id: str) -> None:
+        edges = getattr(self._block, "edges", None)
+        if edges is not None and edge_id not in edges:
+            edges[edge_id] = self.inner.get_edge(edge_id)
+
+    def _cancel_block(self) -> None:
+        """Journal the state from before the block that is being rolled back."""
+        records, edges = self._block.records, self._block.edges
+        self._block.records, self._block.edges = {}, {}
+        lines: list[dict[str, Any]] = []
+        for memory_id, (live, retired) in records.items():
+            lines.append({"op": "delete", "id": memory_id})
+            if live is not None:
+                lines.append(_add_line(live))
+            elif retired is not None:
+                metadata = dict(retired.metadata)
+                at = metadata.pop(REMOVED_AT_KEY, None)
+                lines.append({**_add_line(retired), "metadata": metadata})
+                lines.append({"op": "delete", "id": memory_id, "removed_at": at})
+        for edge_id, edge in edges.items():
+            lines.append({"op": "delete_edge", "id": edge_id})
+            if edge is not None:
+                lines.append(_edge_line(edge))
+        try:
+            for line in lines:
+                self.journal.append(line)
+        except Exception as exc:  # must not replace the error that ended the block
+            _log.warning(
+                "a rolled-back change stays in the journal, so its check will fail",
+                extra={"path": str(self.journal.path), "error": str(exc)},
+            )
 
     # -- reads (pass-through) -----------------------------------------------
 
@@ -460,6 +544,9 @@ class JournalingStore(MemoryStore):
 
     def list_by_scope(self, **kwargs):
         return self.inner.list_by_scope(**kwargs)
+
+    def list_by_operator(self, operators, **kwargs):
+        return self.inner.list_by_operator(operators, **kwargs)
 
     def count(self, **kwargs) -> int:
         return self.inner.count(**kwargs)
@@ -492,6 +579,10 @@ def snapshot_hash(memory: Any) -> str:
     and removed records kept in history. Excludes embeddings (model-version-bound floats) and access
     statistics (read-side state). Reading the store never changes its hash.
     """
+    return hashlib.sha256(_dumps(_canonical_state(memory)).encode("utf-8")).hexdigest()
+
+
+def _canonical_state(memory: Any) -> dict[str, Any]:
     def canonical(recs: list[MemoryRecord]) -> list[dict[str, Any]]:
         return [
             {
@@ -527,7 +618,7 @@ def snapshot_hash(memory: Any) -> str:
     # Left out when empty, so hashes taken before history existed still match.
     if removed := canonical(memory.store.list_retired()):
         state["removed"] = removed
-    return hashlib.sha256(_dumps(state).encode("utf-8")).hexdigest()
+    return state
 
 
 def replay_journal(
@@ -608,6 +699,9 @@ def replay_journal(
     return memory
 
 
+_UNCHAINED = "journal predates hash chaining"
+
+
 def verify_journal_integrity(
     path: str | Path,
     *,
@@ -634,7 +728,7 @@ def verify_journal_integrity(
     chain closes that: every line commits to its predecessor.
     """
     prev_hash = GENESIS_LINE_HASH
-    expected_seq = 1
+    expected_seq, unchained = 1, 0
     try:
         lines = Journal.read(path)
     except JournalCorruptionError as exc:
@@ -645,19 +739,27 @@ def verify_journal_integrity(
     except OSError as exc:
         return False, f"journal could not be read: {exc}"
     for op in lines:
-        if "line_hash" not in op:
-            # Written before chaining existed: verify what we can and say so.
-            return True, (
-                f"journal predates hash chaining (no line_hash at seq {op.get('seq')}); "
-                "integrity of line ordering cannot be proven for this file"
-            )
+        if not isinstance(op, dict):
+            return False, f"journal line {expected_seq} is not a journal record"
         if op.get("seq") != expected_seq:
             return False, (
                 f"journal line sequence gap: expected seq {expected_seq}, found "
                 f"{op.get('seq')} - a line was removed or reordered"
             )
+        if "line_hash" not in op:
+            # Written before chaining existed. Only the start of a file can be, and
+            # never with a key: otherwise taking the hash off one line would excuse
+            # every line after it from being checked.
+            if key is not None or prev_hash != GENESIS_LINE_HASH:
+                return False, (
+                    f"journal line {expected_seq} has no hash, so it cannot be verified: "
+                    "the hash was removed, or the line was written without the journal's key"
+                )
+            unchained = expected_seq
+            expected_seq += 1
+            continue
         recomputed = _line_hash(op, prev_hash, key)
-        if not hmac.compare_digest(recomputed, str(op["line_hash"])):
+        if not hmac.compare_digest(recomputed.encode(), str(op["line_hash"]).encode()):
             return False, (
                 f"journal line {op['seq']} fails its hash: the line was edited, the "
                 "line before it was removed, or the wrong key was supplied"
@@ -689,6 +791,11 @@ def verify_journal_integrity(
             "expect_last_seq/expect_last_hash from a checkpoint stored elsewhere, or "
             "use verify_journal() to compare the replay against live state."
         )
+    if unchained:
+        return True, (
+            f"{_UNCHAINED} (no line_hash up to seq {unchained}); "
+            "integrity of line ordering cannot be proven for this file"
+        )
     return True, f"journal intact: {last_seq} line(s) chained"
 
 
@@ -705,8 +812,159 @@ def verify_journal(path: str | Path, memory: Any, *, key: bytes | None = None) -
     intact, _reason = verify_journal_integrity(path, key=key)
     if not intact:
         return False
-    replayed = replay_journal(path, embedding_provider=memory.embed)
+    return _comparable(_replayed_state(path)) == _comparable(_canonical_state(memory))
+
+
+class _NoEmbeddings:
+    """Stands in for a model where only state that excludes embeddings is compared."""
+
+    dim = 1
+    model_name = "none"
+
+    def encode(self, text: str) -> np.ndarray:
+        return np.ones(1, dtype=np.float32)
+
+
+def _comparable(value: Any) -> str:
+    """Canonical text in which numbers compare by value: Postgres returns 1e20 as an int."""
+    def by_value(item: Any) -> Any:
+        if isinstance(item, dict):
+            return {k: by_value(v) for k, v in item.items()}
+        if isinstance(item, list):
+            return [by_value(v) for v in item]
+        return int(item) if isinstance(item, float) and item.is_integer() else item
+
+    return _dumps(by_value(value))
+
+
+def _replayed_state(path: Path | str) -> dict[str, Any]:
+    replayed = replay_journal(path, embedding_provider=_NoEmbeddings())
     try:
-        return snapshot_hash(replayed) == snapshot_hash(memory)
+        return _canonical_state(replayed)
     finally:
         replayed.close()
+
+
+@dataclass(frozen=True)
+class JournalCheck:
+    """The result of ``Memory.verify_journal``.
+
+    ``status`` is one of:
+
+    - ``verified``: the journal is unbroken and replaying it gives the stored records.
+    - ``failed``: the journal was altered, or the stored records do not match it.
+    - ``inconclusive``: no answer either way: the journal is still empty, its oldest
+      lines were written before lines were chained, or the store was being written to
+      during every attempt.
+    - ``not_configured``: this ``Memory`` has no journal.
+
+    The counts cover the whole store, every tenant included.
+    """
+
+    status: str
+    detail: str
+    missing: int = 0
+    """Journaled records that are not in the store."""
+    changed: int = 0
+    """Stored records that differ from what was journaled."""
+    unexpected: int = 0
+    """Stored records the journal never saw."""
+
+
+_CHECK_ATTEMPTS = 4
+_CHECK_PAUSE_SECONDS = 0.2
+
+
+def check_journal(memory: Any) -> tuple[JournalCheck, list[tuple[str, dict[str, Any]]]]:
+    """Compare a store with its journal, and list the records that differ.
+
+    Each difference is ``missing``, ``changed`` or ``unexpected``, with the record as
+    journaled, or as stored when the journal has none.
+    """
+    journal = getattr(memory.store, "journal", None)
+    if journal is None:
+        return JournalCheck("not_configured", "no journal is configured"), []
+    if _last_line(journal.path) is None:
+        if memory.store.count() == 0:
+            return JournalCheck("inconclusive", "the journal and the store are empty"), []
+        return JournalCheck(
+            "failed", "the journal is empty, but the store is not"
+        ), []
+    # A line is journaled just before its record is stored, so a mismatch can be a
+    # write in progress. Only one that is still there once open transactions have ended,
+    # and without new lines, is real.
+    last_seq = None
+    for attempt in range(_CHECK_ATTEMPTS):
+        if attempt:
+            try:
+                with memory.store.exclusive():
+                    pass
+            except sqlite3.OperationalError:
+                break  # still locked after the store's own timeout
+            time.sleep(_CHECK_PAUSE_SECONDS)
+        seq = _last_seq_in_file(journal.path)
+        intact, detail = verify_journal_integrity(journal.path, key=journal._key)
+        if not intact:
+            return JournalCheck("failed", detail.replace(str(journal.path), "file")), []
+        try:
+            journaled = _replayed_state(journal.path)
+        except Exception as exc:  # the file can hold anything; the answer is the same
+            return JournalCheck(
+                "failed", f"the journal could not be replayed ({type(exc).__name__})"
+            ), []
+        stored = _canonical_state(memory)
+        if _comparable(journaled) == _comparable(stored):
+            if detail.startswith(_UNCHAINED):
+                return JournalCheck("inconclusive", f"{detail}; the store matches it"), []
+            return JournalCheck("verified", f"{detail}; the store matches it"), []
+        if seq == last_seq == _last_seq_in_file(journal.path):
+            return _mismatch(journaled, stored)
+        last_seq = seq
+    return JournalCheck(
+        "inconclusive", "the store was being written to while it was checked; try again"
+    ), []
+
+
+def _mismatch(
+    journaled: dict[str, Any], stored: dict[str, Any]
+) -> tuple[JournalCheck, list[tuple[str, dict[str, Any]]]]:
+    then = {rec["id"]: rec for rec in journaled["records"]}
+    now = {rec["id"]: rec for rec in stored["records"]}
+    differences = [
+        *(("missing", rec) for rec_id, rec in then.items() if rec_id not in now),
+        *(("changed", rec) for rec_id, rec in then.items()
+          if rec_id in now and _comparable(now[rec_id]) != _comparable(rec)),
+        *(("unexpected", rec) for rec_id, rec in now.items() if rec_id not in then),
+    ]
+    counts = {
+        kind: sum(found == kind for found, _ in differences)
+        for kind in ("missing", "changed", "unexpected")
+    }
+    detail = (
+        "the stored records do not match the journal: they were changed outside GENOME, or "
+        "a crash cut a write short"
+    )
+    if not differences:
+        detail = "links between records, or the history of removed ones, do not match the journal"
+    elif counts["unexpected"] == len(differences):
+        detail = (
+            "the store has records the journal never saw: it was written to without the "
+            "journal, or the journal was started later"
+        )
+    return JournalCheck("failed", detail, **counts), differences
+
+
+def journal_from_env() -> dict[str, Any]:
+    """``Memory`` arguments from GENOME_JOURNAL and GENOME_JOURNAL_KEY, for the servers."""
+    path, key = os.environ.get("GENOME_JOURNAL"), os.environ.get("GENOME_JOURNAL_KEY")
+    if not path:
+        if key:
+            raise ConfigError(
+                "GENOME_JOURNAL_KEY is set but GENOME_JOURNAL is not",
+                hint="Set GENOME_JOURNAL to the journal file's path.",
+            )
+        return {}
+    return {
+        "journal": str(Path(path).expanduser()),
+        "journal_key": os.fsencode(key) if key else None,
+    }

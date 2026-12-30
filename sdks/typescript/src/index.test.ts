@@ -96,6 +96,37 @@ test("revokeRetry POSTs the reason and author to the decision", async () => {
   });
 });
 
+test("the revoke token travels in the body, for revoking and for replacing", async () => {
+  const { fetch, calls } = mockFetch({ status: 201, body: { id: "dec_2", revoke_token: "grv_y" } });
+  const mem = new Memory({ baseUrl: "http://x", fetch });
+  const decision = await mem.recordDecision({
+    outcome: "deny", issueRevokeToken: true, supersedes: "dec_1", revokeToken: "grv_x",
+  });
+  assert.equal(decision.revoke_token, "grv_y");
+  await mem.revokeRetry("dec_2", { reason: "closed", revokeToken: "grv_y" });
+  assert.deepEqual(calls.map((c) => JSON.parse(c.init.body as string)), [
+    { outcome: "deny", issue_revoke_token: true, supersedes: "dec_1", revoke_token: "grv_x" },
+    { reason: "closed", revoke_token: "grv_y" },
+  ]);
+  assert.ok(calls.every((c) => !c.url.includes("grv_")));
+});
+
+test("adminDeleteDecision POSTs the reason, and verifyJournal reads the check", async () => {
+  const { fetch, calls } = mockFetch({ body: { status: "verified", decision_id: "dec/1" } });
+  const mem = new Memory({ baseUrl: "http://x", fetch });
+  const note = await mem.adminDeleteDecision("dec/1", {
+    reason: "privacy", deletedBy: "admin", userId: "alice",
+  });
+  assert.equal(note.decision_id, "dec/1");
+  assert.equal(calls[0]!.init.method, "POST");
+  assert.equal(calls[0]!.url, "http://x/v1/decisions/dec%2F1/delete");
+  assert.deepEqual(JSON.parse(calls[0]!.init.body as string), {
+    reason: "privacy", deleted_by: "admin", user_id: "alice",
+  });
+  assert.equal((await mem.verifyJournal()).status, "verified");
+  assert.equal(calls[1]!.url, "http://x/v1/journal/verify");
+});
+
 test("decision and history reads use the right paths and scope", async () => {
   const { fetch, calls } = mockFetch({ body: [] });
   const mem = new Memory({ baseUrl: "http://x", fetch });

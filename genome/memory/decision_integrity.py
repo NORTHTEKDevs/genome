@@ -20,7 +20,8 @@ contradicts the id. Records written before signatures existed have ordinary
 only, and are reported as ``unsigned``.
 
 What this cannot detect: deletion of a whole record, or replacement of it with
-an unsigned one under a new id. The journal covers those.
+an unsigned one under a new id. The journal covers those, and ``decision_audit``
+checks it when there is one.
 
 # Copyright 2026 Northtek (FrostByte Digital LLC)
 # SPDX-License-Identifier: Apache-2.0
@@ -57,10 +58,10 @@ RETRY_REFUSAL_COUNT_OPERATOR = "retry_refusal_count"
 UNSEARCHABLE_OPERATORS = frozenset({
     RETRY_REVOCATION_OPERATOR, RETRY_REFUSAL_OPERATOR, RETRY_REFUSAL_COUNT_OPERATOR,
 })
+#: Record types that hold a decision's place in its chain.
+CHAIN_OPERATORS = frozenset({DECISION_OPERATOR, DECISION_DELETION_OPERATOR})
 #: Record types that only the decision modules may write or remove.
-PROTECTED_DECISION_OPERATORS = UNSEARCHABLE_OPERATORS | {
-    DECISION_OPERATOR, DECISION_DELETION_OPERATOR,
-}
+PROTECTED_DECISION_OPERATORS = UNSEARCHABLE_OPERATORS | CHAIN_OPERATORS
 
 _HMAC = "hmac-sha256"
 _DIGEST = "sha256"
@@ -262,6 +263,7 @@ def require_integrity(memory: Any, record: MemoryRecord) -> DecisionIntegrity:
 
 
 __all__ = [
+    "CHAIN_OPERATORS",
     "DECISION_DELETION_OPERATOR",
     "DECISION_OPERATOR",
     "PROTECTED_DECISION_OPERATORS",
