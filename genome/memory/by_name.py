@@ -21,7 +21,7 @@ from typing import Any
 
 from genome.errors import GenomeError
 from genome.memory.decision_tokens import redact_tokens
-from genome.memory.decisions import DecisionRecord, authorize_retry
+from genome.memory.decisions import DecisionRecord, authorize_retry, refuse_misplaced_tokens
 from genome.memory.entities import find_entities, find_or_create_entity
 from genome.memory.retry_control import check_supersede
 from genome.memory.schema import MemoryRecord
@@ -98,6 +98,7 @@ def record_decision_about(
     evidence = _clean_facts(facts)
     about, decided_by = _clean(about), _clean(decided_by)
     supersedes, revoke_token = _clean(supersedes), _clean(revoke_token)
+    refuse_misplaced_tokens(retry_authority, supersedes=supersedes, revoke_token=revoke_token)
     if supersedes is not None:
         # Before anything is written, and so that the subject is found in the tenant of
         # the decision being replaced. record_decision checks again under its lock.

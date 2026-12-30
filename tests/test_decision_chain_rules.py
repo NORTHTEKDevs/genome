@@ -394,7 +394,7 @@ def test_a_replacement_ends_the_old_chain_and_both_audits_show_the_link(mem):
     )
     later = mem.retry_decision(new.id, "four", actor="new boss")
     error = _refused(mem.retry_decision, second.id, "x", actor="boss")
-    assert error.reason == "revoked" and new.id in error.hint
+    assert error.reason == "revoked" and later.id in error.hint
     for old in (first, second):
         report = mem.decision_audit(old.id)
         assert [e["decision_id"] for e in report["superseded_by"]] == [new.id]
@@ -575,3 +575,48 @@ def test_a_loop_or_junk_in_altered_links_does_not_break_the_audit(mem):
         mem.store.update(first.id, metadata=meta)
         assert mem.decision_audit(second.id)["revision_chain"]
     assert retry_control.retry_blocker(mem, mem.store.get(second.id)) == "unverified"
+
+
+# What to do next, once some of the decisions involved are gone
+
+
+def test_a_replacement_stays_in_force_when_only_its_retry_was_deleted(mem):
+    old = mem.record_decision("old")
+    new = mem.record_decision("new", supersedes=old.id, retry_authority="boss")
+    retry = mem.retry_decision(new.id, "newer", actor="boss")
+    mem.admin_delete_decision(retry.id, reason="mistake")
+    error = _refused(mem.record_decision, "x", supersedes=old.id)
+    assert (error.reason, error.latest_decision_id) == ("already_superseded", new.id)
+    assert mem.record_decision("x", supersedes=new.id).supersedes == new.id
+
+
+def test_replacing_twice_points_at_the_replacement_of_the_replacement(mem):
+    old = mem.record_decision("old", retry_authority="boss")
+    mid = mem.record_decision("mid", supersedes=old.id)
+    new = mem.record_decision("new", supersedes=mid.id)
+    assert _refused(mem.record_decision, "x", supersedes=old.id).latest_decision_id == new.id
+    mem.admin_delete_decision(mid.id, reason="mistake")
+    assert _refused(mem.record_decision, "x", supersedes=old.id).latest_decision_id == new.id
+    error = _refused(mem.retry_decision, old.id, "x", actor="boss")
+    assert new.id in error.hint and mid.id not in error.hint
+    mem.admin_delete_decision(new.id, reason="mistake")
+    error = _refused(mem.retry_decision, old.id, "x", actor="boss")
+    assert "supersedes" in error.hint and new.id not in error.hint
+
+
+def test_the_audit_does_not_send_you_to_a_retry_when_there_is_none_left(mem):
+    first = mem.record_decision("one", retry_authority="boss")
+    second = mem.retry_decision(first.id, "two", actor="boss")
+    third = mem.retry_decision(second.id, "three", actor="boss")
+    assert "newest linked decision is the one to retry" in _summary(mem, first.id)
+    mem.admin_delete_decision(third.id, reason="mistake")
+    for decision in (first, second):
+        summary = _summary(mem, decision.id)
+        assert "is the one to retry" not in summary and "supersedes" in summary
+
+
+def test_misplaced_tokens_are_refused_before_anything_is_written(mem):
+    for wrong in ({"retry_authority": "grt_" + "a" * 43}, {"revoke_token": "grv_" + "a" * 43}):
+        with pytest.raises(ValueError):
+            record_decision_about(mem, "x", about="order 9", facts={"s": "bad"}, **wrong)
+    assert mem.count() == 0

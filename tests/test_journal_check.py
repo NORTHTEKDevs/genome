@@ -12,6 +12,7 @@ import asyncio
 import json
 import sqlite3
 import threading
+import time
 
 import pytest
 
@@ -204,3 +205,123 @@ def test_the_servers_take_a_journal_from_the_environment(tmp_path, monkeypatch):
     env = server.client_config()["mcpServers"]["genome"]["env"]
     assert env["GENOME_JOURNAL"] == str((tmp_path / "env.journal").resolve())
     assert "GENOME_JOURNAL_KEY" not in env
+
+
+def _lines(path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def _rewrite(path, lines) -> None:
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+
+
+def test_taking_the_hash_off_a_line_does_not_excuse_the_rest(mem, tmp_path):
+    decision = mem.record_decision("one", retry_authority="boss")
+    revocation = mem.revoke_retry(decision.id, reason="closed")
+    mem.record_decision("later")
+    path = tmp_path / "m.journal"
+    lines = [line for line in _lines(path) if line["id"] != revocation.id]
+    assert _sql(tmp_path, "DELETE FROM memories WHERE id = ?", revocation.id) == 1
+    del lines[0]["line_hash"]
+    _rewrite(path, lines)
+    assert mem.verify_journal().status == "failed"
+    assert mem.decision_audit(decision.id)["summary"][0].startswith("WARNING")
+
+
+def test_only_the_start_of_an_unkeyed_journal_may_lack_hashes(tmp_path):
+    path = tmp_path / "m.journal"
+    with _open(tmp_path, journal_key=None) as m:
+        for text in ("a", "b", "c"):
+            m.add(text)
+        lines = _lines(path)
+        old = [{k: v for k, v in line.items() if k != "line_hash"} for line in lines]
+        _rewrite(path, old)
+        m.add("d")
+        check = m.verify_journal()
+        assert check.status == "inconclusive" and "the store matches it" in check.detail
+        mixed = _lines(path)
+        mixed[3]["content"] = "edited"
+        _rewrite(path, mixed)
+        assert m.verify_journal().status == "failed"
+        _rewrite(path, [lines[0], old[1], lines[2]])
+        assert m.verify_journal().status == "failed"
+
+
+@pytest.mark.parametrize("junk", ["5", "[]", '"x"', "null"])
+@pytest.mark.parametrize("at_end", [False, True])
+def test_a_line_that_is_not_a_record_is_a_failure_not_a_crash(mem, tmp_path, junk, at_end):
+    decision = mem.record_decision("one")
+    path = tmp_path / "m.journal"
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text + junk + "\n" if at_end else junk + "\n" + text, encoding="utf-8")
+    assert mem.verify_journal().status == "failed"
+    assert mem.decision_audit(decision.id)["journal"]["status"] == "failed"
+
+
+def test_a_rolled_back_replacement_leaves_the_journal_right(mem, monkeypatch):
+    first = mem.record_decision("one", retry_authority="boss")
+    real = mem.store.inner.add
+
+    def full(record):
+        if record.operator == "retry_revocation":
+            raise OSError("disk full")
+        return real(record)
+
+    monkeypatch.setattr(mem.store.inner, "add", full)
+    with pytest.raises(OSError):
+        mem.record_decision("two", supersedes=first.id)
+    assert mem.verify_journal().status == "verified"
+    monkeypatch.undo()
+    mem.record_decision("two", supersedes=first.id)
+    assert mem.verify_journal().status == "verified"
+
+
+def test_everything_a_rolled_back_block_touched_is_restored_in_the_journal(mem):
+    a, b, c = (mem.add(text)[0] for text in "abc")
+    kept, cut = mem.link(a.id, b.id, "knows"), mem.link(b.id, c.id, "knows")
+    entity = mem.find_or_create_entity("order 1")
+    gone = mem.record_fact(entity.id, "status", "open")
+    fact = mem.record_fact(entity.id, "size", "big")
+    mem.delete(gone.id)
+    with pytest.raises(RuntimeError), mem.store.exclusive():
+        mem.store.update(a.id, content="changed")
+        mem.store.delete_edge(cut.id)
+        mem.store.delete(a.id)
+        mem.store.retire(fact.id, at=1.0)
+        mem.store.delete(gone.id)
+        raise RuntimeError
+    assert mem.store.get(a.id).content == "a" and mem.store.get_edge(kept.id) is not None
+    assert mem.store.get_retired(gone.id) is not None
+    check = mem.verify_journal()
+    assert check.status == "verified", check
+
+
+def test_a_number_stored_in_another_form_is_not_a_change(mem, tmp_path):
+    note = mem.add("n", metadata={"sizes": [1e20, 0.5]})[0]
+    for stored, status in (("[100000000000000000000, 0.5]", "verified"), ("[1e20, 0.6]", "failed")):
+        text = '{"sizes": ' + stored + "}"
+        assert _sql(tmp_path, "UPDATE memories SET metadata = ? WHERE id = ?", text, note.id) == 1
+        assert mem.verify_journal().status == status
+
+
+def test_an_open_transaction_is_waited_for(mem, tmp_path):
+    mem.record_decision("one")
+    line_written = threading.Event()
+
+    def slow_write():
+        other = _open(tmp_path)
+        try:
+            with other.store.exclusive():
+                other.add("slow")
+                line_written.set()
+                time.sleep(0.6)
+        finally:
+            other.close()
+
+    writer = threading.Thread(target=slow_write)
+    writer.start()
+    try:
+        assert line_written.wait(10)
+        assert mem.verify_journal().status == "verified"
+    finally:
+        writer.join(10)

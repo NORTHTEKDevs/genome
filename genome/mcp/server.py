@@ -239,7 +239,7 @@ def forget(
     if top.score < min_score:
         return (
             f"Not forgetting: the closest memory to '{query}' scored only "
-            f"{top.score:.2f} (min_score {min_score:.2f}): {top.content}. "
+            f"{top.score:.2f} (min_score {min_score:.2f}): {public_content(top.record)}. "
             "Sharpen the query so it names that memory, or if this is the one "
             "meant, call forget again with a lower min_score."
         )
@@ -249,7 +249,16 @@ def forget(
             f"decision record ({top.id}), and nothing else was deleted. If another "
             "memory was meant, sharpen the query so it names that one."
         )
-    facts = 0
+    facts, erased = 0, {top.id}
+    if erase and top.record.operator == ENTITY_OPERATOR:
+        store = memory().store
+        erased |= {
+            rec.id for rec in (
+                *store.list_by_operator({FACT_OPERATOR}, user_id=user_id, agent_id=None),
+                *store.list_retired(user_id=user_id),
+            )
+            if rec.metadata.get("entity_id") == top.id
+        }
     if top.record.operator == ENTITY_OPERATOR:
         facts = len(memory().entity_timeline(top.id, user_id=user_id))
     if not memory().delete(top.id, erase=erase, user_id=user_id):
@@ -264,7 +273,7 @@ def forget(
                 ". Another record with the same text is still in history; repeat this "
                 "call to erase it too"
             )
-        reply += evidence_copies(memory(), top.record)
+        reply += evidence_copies(memory(), top.record, erased)
     elif top.record.operator in {ENTITY_OPERATOR, FACT_OPERATOR}:
         reply += ". facts_known_at still shows it for earlier times; erase=true removes that too"
     return reply

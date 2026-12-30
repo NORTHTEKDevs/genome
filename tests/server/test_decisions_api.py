@@ -348,3 +348,18 @@ def test_the_new_routes_need_the_api_key(mem, monkeypatch):
     key = {"X-API-Key": "secret"}
     assert locked.post(url, json={"reason": "x"}, headers=key).status_code == 400
     assert locked.post(url, json={"reason": "x", **ALICE}, headers=key).status_code == 200
+
+
+def test_a_malformed_request_does_not_get_its_tokens_back(client):
+    first = _record(client, issue_retry_token=True, issue_revoke_token=True)
+    retry, revoke = first["retry_token"], first["revoke_token"]
+    url = f"/v1/decisions/{first['id']}"
+    for path, body in (
+        (f"{url}/revoke", {"revoke_token": revoke}),
+        (f"{url}/retry", {"retry_token": retry}),
+        ("/v1/decisions", {"supersedes": first["id"], "revoke_token": revoke}),
+        (f"{url}/retry", {"outcome": "x", "actor": "m", "retry_token": [retry]}),
+    ):
+        reply = client.post(path, json=body)
+        assert reply.status_code == 422 and reply.json()["detail"][0]["loc"]
+        assert retry not in reply.text and revoke not in reply.text

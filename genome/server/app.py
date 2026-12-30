@@ -314,6 +314,8 @@ def create_app(memory: Memory | None = None):
     """Create the FastAPI app. Accepts an optional pre-built Memory for testing."""
     _require_fastapi()
     from fastapi import Depends, FastAPI, Header, HTTPException, Query
+    from fastapi.encoders import jsonable_encoder
+    from fastapi.exceptions import RequestValidationError
     from fastapi.responses import JSONResponse
 
     # Lazy memory: wrap in a box so the first request builds it and subsequent
@@ -391,6 +393,14 @@ def create_app(memory: Memory | None = None):
             exc, tags={"path": request.url.path, "method": request.method},
         )
         return JSONResponse(status_code=500, content={"detail": "internal error"})
+
+    @app.exception_handler(RequestValidationError)
+    async def _refuse_malformed_request(request, exc):  # type: ignore[no-untyped-def]
+        """FastAPI's own reply repeats the body, which can hold a retry or revoke token."""
+        errors = exc.errors()
+        if request.url.path.startswith("/v1/decisions"):
+            errors = [{k: v for k, v in e.items() if k not in {"input", "ctx"}} for e in errors]
+        return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
 
     @app.exception_handler(DecisionProtectedError)
     async def _refuse_decision_change(request, exc):  # type: ignore[no-untyped-def]

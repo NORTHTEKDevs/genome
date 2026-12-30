@@ -126,14 +126,17 @@ def saved_decision(memory: Any, decision: DecisionRecord, heading: str) -> str:
     return "\n".join(lines)
 
 
-def evidence_copies(memory: Any, record: MemoryRecord) -> str:
-    """What to add when a fact or subject was erased but decisions still quote it."""
+def evidence_copies(memory: Any, record: MemoryRecord, erased_facts: set[str]) -> str:
+    """What to add when a fact or subject was erased but decisions still quote it.
+
+    ``erased_facts`` are the ids of the facts that went with it.
+    """
     holding = [
         rec.id for rec in memory.store.list_by_operator(
             {DECISION_OPERATOR}, user_id=record.user_id, agent_id=record.agent_id
         )
         if any(
-            record.id in (fact.get("fact_id"), rec.metadata.get("entity_id"))
+            fact.get("fact_id") in erased_facts or rec.metadata.get("entity_id") == record.id
             for fact in rec.metadata.get("facts") or []
         )
     ]

@@ -379,3 +379,21 @@ def test_erasing_a_fact_names_the_decisions_that_still_quote_it(mem):
     assert "admin_delete_decision" in reply and bobs not in reply
     server.remember("likes tea")
     assert "admin_delete_decision" not in server.forget("likes tea", erase=True)
+
+
+def test_forget_hides_tokens_and_names_every_decision_with_a_copy(mem):
+    entity = mem.find_or_create_entity("order 77", user_id="default")
+    fact = mem.record_fact(entity.id, "status", "damaged", user_id="default")
+    cited = mem.record_decision("approve", fact_ids=[fact.id], user_id="default")
+    assert cited.entity_id is None
+    reply = server.forget("order 77", min_score=-1.0, erase=True)
+    if reply.startswith("Erased: order 77") or "with the" in reply:
+        assert cited.id in reply
+    else:
+        pytest.fail(reply)
+    token = "grt_" + "a" * 43
+    old = mem.store.get(cited.id)
+    mem.store.update(old.id, content=f"decision: {token}")
+    mem.store.delete(entity.id)
+    reply = server.forget("something else", min_score=1.1)
+    assert reply.startswith("Not forgetting") and token not in reply and "[retry token]" in reply

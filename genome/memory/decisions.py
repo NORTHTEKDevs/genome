@@ -195,6 +195,22 @@ def public_metadata(record: MemoryRecord) -> dict[str, Any]:
     )
 
 
+def refuse_misplaced_tokens(
+    retry_authority: str | None, *, supersedes: str | None, revoke_token: str | None
+) -> None:
+    """Raise ValueError if a token was passed where it does nothing or would be stored."""
+    if retry_authority is not None and redact_tokens(retry_authority) != retry_authority:
+        raise ValueError(
+            "retry_authority is the name of whoever may retry, not a token; pass "
+            "issue_retry_token=True to have a token generated"
+        )
+    if revoke_token is not None and supersedes is None:
+        raise ValueError(
+            "revoke_token is for replacing a decision, with supersedes; pass "
+            "issue_revoke_token=True to have one generated for this decision"
+        )
+
+
 def public_content(record: MemoryRecord) -> str:
     """A record's text as it may leave the process, like ``public_metadata``."""
     if record.operator not in PROTECTED_DECISION_OPERATORS:
@@ -374,11 +390,7 @@ def record_decision(
     two; both audits show it. The new decision belongs to the old one's tenant and is
     otherwise independent: it has its own subject, authority and tokens.
     """
-    if retry_authority is not None and redact_tokens(retry_authority) != retry_authority:
-        raise ValueError(
-            "retry_authority is the name of whoever may retry, not a token; pass "
-            "issue_retry_token=True to have a token generated"
-        )
+    refuse_misplaced_tokens(retry_authority, supersedes=supersedes, revoke_token=revoke_token)
     if revises is not None:
         if issue_retry_token or issue_revoke_token:
             raise ValueError(
@@ -399,11 +411,6 @@ def record_decision(
         raise ValueError(
             "retry_token is for revising a decision; pass issue_retry_token=True to "
             "have one generated for this decision"
-        )
-    if revoke_token is not None and supersedes is None:
-        raise ValueError(
-            "revoke_token is for replacing a decision, with supersedes; pass "
-            "issue_revoke_token=True to have one generated for this decision"
         )
     links: dict[str, Any] = {}
     replaces = None

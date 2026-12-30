@@ -29,6 +29,8 @@ _NOBODY = {
     "revoked": "permission was permanently revoked",
     "subject_deleted": "what it was about has been deleted",
     "already_retried": "it was already retried; the newest linked decision is the one to retry",
+    "retry_deleted": "it was already retried and the latest retry was deleted; a new decision "
+    "can replace it with supersedes",
     "unverified": "this decision, or one linked to it, did not pass its integrity check",
 }
 
@@ -206,7 +208,7 @@ def _journal_lines(report: Mapping[str, Any]) -> list[str]:
     if journal["status"] == "not_configured":
         return []
     if journal["status"] == "verified":
-        return ["Journal: verified; no record was removed or changed outside GENOME."]
+        return ["Journal: verified; the database matches it."]
     if journal["status"] == "inconclusive":
         return [f"Journal: could not be checked ({one_line(journal['detail'])})."]
     lines = [f"WARNING: the journal check failed: {one_line(journal['detail'])}."]

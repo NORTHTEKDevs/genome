@@ -36,7 +36,7 @@ keeping the latest would let a caller push an earlier attempt out of the record.
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -232,24 +232,57 @@ def retries_by_decision(index: dict[str, MemoryRecord]) -> dict[str, list[str]]:
     return retries
 
 
+def _chain_from(
+    index: dict[str, MemoryRecord], *starts: str
+) -> Iterator[tuple[MemoryRecord, int, bool]]:
+    """The decisions on file at or after ``starts``: record, depth, and if it was retried."""
+    retries = retries_by_decision(index)
+    queue, seen = [(start, 0) for start in starts], set(starts)
+    while queue:
+        decision_id, depth = queue.pop()
+        rec, later = index.get(decision_id), retries.get(decision_id, [])
+        if rec is not None and rec.operator == DECISION_OPERATOR:
+            yield rec, depth, bool(later)
+        fresh = [r for r in later if r not in seen]  # altered records can form a loop
+        seen.update(fresh)
+        queue.extend((r, depth + 1) for r in fresh)
+
+
+def _newest(found: Iterable[tuple[MemoryRecord, int, bool]]) -> str | None:
+    # Two decisions can share a clock tick; the longer branch then wins.
+    return max(((r.created_at, depth, r.id) for r, depth, _ in found), default=(0, 0, None))[2]
+
+
 def end_of_chain(index: dict[str, MemoryRecord], *starts: str) -> str | None:
     """The newest decision at or after any of ``starts`` that was not itself retried.
 
     None when every candidate was deleted: that chain cannot be continued.
     """
-    retries = retries_by_decision(index)
-    ends: list[tuple[float, int, str]] = []
-    queue, seen = [(start, 0) for start in starts], set(starts)
-    while queue:
-        decision_id, depth = queue.pop()
-        rec, later = index.get(decision_id), retries.get(decision_id, [])
-        if rec is not None and not later and rec.operator == DECISION_OPERATOR:
-            # Two decisions can share a clock tick; the longer branch then wins.
-            ends.append((rec.created_at, depth, decision_id))
-        fresh = [r for r in later if r not in seen]  # altered records can form a loop
-        seen.update(fresh)
-        queue.extend((r, depth + 1) for r in fresh)
-    return max(ends)[2] if ends else None
+    return _newest(entry for entry in _chain_from(index, *starts) if not entry[2])
+
+
+def current_replacement(index: dict[str, MemoryRecord], root: str) -> str | None:
+    """The decision now standing in for the chain that starts at ``root``, if any.
+
+    A replacement can be retried and replaced itself, so this follows both to the end.
+    One whose whole chain was deleted does not count.
+    """
+    replacements: dict[str, list[str]] = {}
+    for decision_id, rec in index.items():
+        replaced = rec.metadata.get(SUPERSEDES_ROOT_FIELD)
+        if isinstance(replaced, str):
+            replacements.setdefault(replaced, []).append(decision_id)
+    generations, seen, current = [], {root}, [root]
+    while current := [
+        r for replaced in current for r in replacements.get(replaced, []) if r not in seen
+    ]:
+        seen.update(current)
+        generations.append(current)
+    for starts in reversed(generations):
+        found = end_of_chain(index, *starts) or _newest(_chain_from(index, *starts))
+        if found is not None:
+            return found
+    return None
 
 
 def retry_of(decision_id: str) -> str:
@@ -319,9 +352,9 @@ def check_retry(
                 reason="wrong_token",
             )
     # Last, so that only a caller who could otherwise retry learns of these.
-    revocation = find_by_purpose(memory, _revocation_of(chain_root(memory, rec)))
-    if revocation is not None:
-        replacement = revocation.metadata.get("superseded_by")
+    root = chain_root(memory, rec)
+    if find_by_purpose(memory, _revocation_of(root)) is not None:
+        replacement = current_replacement(decision_index(memory, rec), root)
         raise RetryAuthorityError(
             f"permission to retry decision {rec.id} was permanently revoked",
             hint=(
@@ -390,27 +423,25 @@ def check_supersede(
         raise MemoryNotFoundError(decision_id)
     root, chain = _ancestry(memory, rec)
     _require_revoke_token(chain, decision_id, revoke_token)
-    index = decision_index(memory, rec)
-    for replacement_id, other in index.items():
-        if other.metadata.get(SUPERSEDES_ROOT_FIELD) != root:
-            continue
-        # A replacement whose whole chain was deleted leaves room for another.
-        if (current := end_of_chain(index, replacement_id)) is not None:
-            raise RetryAuthorityError(
-                f"decision {decision_id} was already replaced; the latest decision that "
-                f"replaces it is {current}",
-                hint=f"Read decision {current} first. If it is wrong too, supersede that one.",
-                reason="already_superseded",
-                latest_decision_id=current,
-            )
+    current = current_replacement(decision_index(memory, rec), root)
+    if current is not None:
+        raise RetryAuthorityError(
+            f"decision {decision_id} was already replaced; the latest decision that "
+            f"replaces it is {current}",
+            hint=f"Read decision {current} first. If it is wrong too, supersede that one.",
+            reason="already_superseded",
+            latest_decision_id=current,
+        )
     return rec, root
 
 
 def retry_blocker(memory: Any, rec: MemoryRecord) -> str | None:
     """Why no one at all could retry this stored decision, or None if someone can.
 
-    ``unverified``, ``revoked``, ``not_granted``, ``subject_deleted`` or
-    ``already_retried``. This is for telling people where they stand. It is no permission check, and records nothing.
+    ``unverified``, ``revoked``, ``not_granted``, ``subject_deleted``,
+    ``already_retried``, or ``retry_deleted`` when it was retried and the chain's latest
+    decision is gone. This is for telling people where they stand. It is no permission
+    check, and records nothing.
     """
     try:
         root = chain_root(memory, rec)
@@ -423,8 +454,9 @@ def retry_blocker(memory: Any, rec: MemoryRecord) -> str | None:
         return "not_granted"
     if _subject_is_deleted(memory, rec):
         return "subject_deleted"
-    if _retries_of(memory, rec)[0]:
-        return "already_retried"
+    retries, index = _retries_of(memory, rec)
+    if retries:
+        return "already_retried" if end_of_chain(index, *retries) else "retry_deleted"
     return None
 
 
