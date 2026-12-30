@@ -144,6 +144,15 @@ export interface RecordDecisionRequest extends Scope {
   retryAuthority?: string;
   /** Also require a secret for every retry; it is returned once, as `retry_token`. */
   issueRetryToken?: boolean;
+  /** Require a second secret to revoke or replace it; returned once, as `revoke_token`. */
+  issueRevokeToken?: boolean;
+  /**
+   * An earlier decision this one replaces, for when that one cannot be retried.
+   * Permanently ends retries of it and of every decision linked to it.
+   */
+  supersedes?: string;
+  /** With `supersedes`: the old decision's `revoke_token`, if it was recorded with one. */
+  revokeToken?: string;
 }
 
 export interface RetryDecisionRequest extends Scope {
@@ -159,6 +168,33 @@ export interface RevokeRetryRequest extends Scope {
   reason: string;
   /** Recorded as given; the server does not check it. */
   revokedBy?: string;
+  /** Needed when the first decision was recorded with `issueRevokeToken`. */
+  revokeToken?: string;
+}
+
+export interface AdminDeleteDecisionRequest extends Scope {
+  reason: string;
+  /** Recorded as given; the server does not check it. */
+  deletedBy?: string;
+}
+
+/** The note left in place of a deleted decision. */
+export interface DecisionDeletion {
+  id: string;
+  decision_id: string;
+  reason: string;
+  deleted_by: string | null;
+  deleted_at: number;
+}
+
+/** Whether the server's store still matches its journal, for every tenant. */
+export interface JournalCheck {
+  status: "verified" | "failed" | "inconclusive" | "not_configured";
+  detail: string;
+  /** Records in the journal but not in the store, different there, or only there. */
+  missing: number;
+  changed: number;
+  unexpected: number;
 }
 
 /** The withdrawal of retry permission for a decision and every retry of it. */
@@ -190,6 +226,7 @@ export interface Decision {
   decided_by: string | null;
   retry_authority: string | null;
   requires_retry_token: boolean;
+  requires_revoke_token: boolean;
   entity_id: string | null;
   valid_at: number | null;
   known_at: number;
@@ -197,6 +234,8 @@ export interface Decision {
   rationale: string | null;
   /** The decision this one retries, if any. */
   revises: string | null;
+  /** The decision this one replaces, if any. */
+  supersedes: string | null;
   user_id: string | null;
   agent_id: string | null;
   /** "signed", "digest", "unsigned", "unverifiable" or "invalid" (altered). */
@@ -206,6 +245,8 @@ export interface Decision {
 export interface RecordedDecision extends Decision {
   /** Set only here, and only with `issueRetryToken`. It cannot be fetched again. */
   retry_token: string | null;
+  /** Set only here, and only with `issueRevokeToken`. It cannot be fetched again. */
+  revoke_token: string | null;
 }
 
 export interface DecisionAudit {
@@ -215,16 +256,30 @@ export interface DecisionAudit {
   generated_at: number;
   decision_id: string;
   integrity: { status: string; detail: string };
+  /** Null for a deleted decision; see `deletion`. */
   decision: Record<string, unknown> | null;
+  /** Who deleted the decision, when and why, if it was deleted. */
+  deletion: Record<string, unknown> | null;
   changes: Record<string, unknown> | null;
   agents: Record<string, unknown> | null;
   revision_chain: Array<Record<string, unknown>>;
+  /** Decisions retried more than once, so that their retries may contradict each other. */
+  splits: Array<{ decision_id: string; retries: string[] }>;
+  /** What this decision's chain replaced, and what replaced it. */
+  supersedes: Record<string, unknown> | null;
+  superseded_by: Array<Record<string, unknown>>;
   /** Set once retry permission was revoked for the chain. */
   retry_revocation: Record<string, unknown> | null;
   /** Refused attempts: the first ones in full, and a count of the rest. */
   refused_retries: {
     saved: Array<Record<string, unknown>>;
     not_saved: Record<string, unknown> | null;
+  };
+  /** The journal check, and which of this decision's records it found wrong. */
+  journal: {
+    status: JournalCheck["status"];
+    detail: string;
+    affected: Array<{ id: string; kind: string; problem: string }>;
   };
 }
 
@@ -551,6 +606,9 @@ export class Memory {
         decided_by: req.decidedBy,
         retry_authority: req.retryAuthority,
         issue_retry_token: req.issueRetryToken,
+        issue_revoke_token: req.issueRevokeToken,
+        supersedes: req.supersedes,
+        revoke_token: req.revokeToken,
         user_id: req.userId,
         agent_id: req.agentId,
       },
@@ -559,8 +617,9 @@ export class Memory {
 
   /**
    * Decide again; the original is kept. Throws `GenomeError` with status 403 when
-   * `actor` or `retryToken` is not the one the original requires, or when retry
-   * permission was revoked.
+   * `actor` or `retryToken` is not the one the original requires, when retry
+   * permission was revoked, or when this decision was already retried. A decision can be
+   * retried once; the error names the latest one, to retry instead.
    */
   async retryDecision(decisionId: string, req: RetryDecisionRequest): Promise<Decision> {
     return this.request<Decision>(
@@ -581,7 +640,8 @@ export class Memory {
 
   /**
    * Withdraw retry permission for good, for a decision and every retry of it.
-   * Revoking again changes nothing and returns the first revocation.
+   * Revoking again changes nothing and returns the first revocation. Throws
+   * `GenomeError` with status 403 when `revokeToken` is needed and missing or wrong.
    */
   async revokeRetry(decisionId: string, req: RevokeRetryRequest): Promise<RetryRevocation> {
     return this.request<RetryRevocation>(
@@ -590,11 +650,38 @@ export class Memory {
         body: {
           reason: req.reason,
           revoked_by: req.revokedBy,
+          revoke_token: req.revokeToken,
           user_id: req.userId,
           agent_id: req.agentId,
         },
       },
     );
+  }
+
+  /**
+   * PERMANENTLY delete one decision, with the evidence copied into it. There is no undo.
+   * A signed note of who and why stays, and `auditDecision` still finds it by the
+   * decision's id. Retries of the decision are kept, with their own copies.
+   */
+  async adminDeleteDecision(
+    decisionId: string, req: AdminDeleteDecisionRequest,
+  ): Promise<DecisionDeletion> {
+    return this.request<DecisionDeletion>(
+      "POST", `/v1/decisions/${encodeURIComponent(decisionId)}/delete`,
+      {
+        body: {
+          reason: req.reason,
+          deleted_by: req.deletedBy,
+          user_id: req.userId,
+          agent_id: req.agentId,
+        },
+      },
+    );
+  }
+
+  /** Whether the server's journal is unbroken and its store still matches it. */
+  async verifyJournal(): Promise<JournalCheck> {
+    return this.request<JournalCheck>("GET", "/v1/journal/verify");
   }
 
   /** Decisions in scope, newest first, optionally about one subject. */
@@ -618,7 +705,10 @@ export class Memory {
     });
   }
 
-  /** Explain a decision: evidence, what changed since, disagreements, every retry. */
+  /**
+   * Explain a decision: evidence, what changed since, disagreements, every retry. Also
+   * takes the id of a deleted decision, or of the note its deletion left.
+   */
   async auditDecision(decisionId: string, opts: Scope = {}): Promise<DecisionAudit> {
     return this.request<DecisionAudit>(
       "GET", `/v1/decisions/${encodeURIComponent(decisionId)}/audit`,

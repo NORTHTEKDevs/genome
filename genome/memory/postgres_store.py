@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
@@ -448,8 +448,24 @@ class PostgresMemoryStore(MemoryStore):
     ) -> list[MemoryRecord]:
         return self._list_scope("memories", user_id=user_id, agent_id=agent_id)
 
+    def list_by_operator(
+        self,
+        operators: Collection[str],
+        *,
+        user_id: str | None = None,
+        agent_id: str | None = None,
+    ) -> list[MemoryRecord]:
+        return self._list_scope(
+            "memories", user_id=user_id, agent_id=agent_id, operators=operators
+        )
+
     def _list_scope(
-        self, table: str, *, user_id: str | None, agent_id: str | None
+        self,
+        table: str,
+        *,
+        user_id: str | None,
+        agent_id: str | None,
+        operators: Collection[str] | None = None,
     ) -> list[MemoryRecord]:
         where_parts: list[str] = []
         params: list[object] = []
@@ -459,6 +475,9 @@ class PostgresMemoryStore(MemoryStore):
         if agent_id is not None:
             where_parts.append("agent_id = %s")
             params.append(agent_id)
+        if operators is not None:
+            where_parts.append("operator = ANY(%s)")
+            params.append(list(operators))
         where_sql = " WHERE " + " AND ".join(where_parts) if where_parts else ""
         with self._lock, self._conn.cursor() as cur:
             cur.execute(f"SELECT {_COLUMNS} FROM {table}{where_sql}", params)

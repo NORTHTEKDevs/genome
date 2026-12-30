@@ -384,9 +384,9 @@ def test_unusable_decision_keys_are_rejected(key, error):
 def test_revises_behaves_like_retry_decision(decided):
     mem, eid, fact, decision = decided
     revision = mem.record_decision("reject", revises=decision.id, decided_by="supervisor")
-    retried = mem.retry_decision(decision.id, "reject", actor="supervisor")
-    for made in (revision, retried):
-        assert (made.revises, made.entity_id, made.user_id) == (decision.id, eid, "u1")
+    retried = mem.retry_decision(revision.id, "reject", actor="supervisor")
+    for made, original in ((revision, decision), (retried, revision)):
+        assert (made.revises, made.entity_id, made.user_id) == (original.id, eid, "u1")
         assert (made.decided_by, made.retry_authority) == ("supervisor", "supervisor")
         assert (made.valid_at, [f.fact_id for f in made.facts]) == (150.0, [fact.id])
     chain = mem.decision_audit(revision.id)["revision_chain"]
@@ -599,10 +599,12 @@ def test_audit_flags_a_revision_that_bypassed_the_check(mem):
     """The first version let record_decision(revises=...) skip the permission check."""
     first = _legacy_decision(mem)
     bypass = _legacy_decision(mem, revises=first, decided_by="intruder", decided_at=11.0)
-    good = mem.retry_decision(first, "hold", actor="supervisor")
-    chain = {e["decision_id"]: e for e in mem.decision_audit(first)["revision_chain"]}
+    good = _legacy_decision(mem, revises=first, decided_by="supervisor", decided_at=12.0)
+    report = mem.decision_audit(first)
+    chain = {e["decision_id"]: e for e in report["revision_chain"]}
     assert chain[bypass]["retry_was_authorized"] is False
-    assert chain[good.id]["retry_was_authorized"] is True
+    assert chain[good]["retry_was_authorized"] is True
+    assert report["splits"] == [{"decision_id": first, "retries": [bypass, good]}]
     assert chain[first]["retry_was_authorized"] is None
 
 

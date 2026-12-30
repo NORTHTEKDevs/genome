@@ -10,7 +10,7 @@ The Memory facade sits on top of this and handles embedding / extraction / synth
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 
 import numpy as np
@@ -114,6 +114,23 @@ class MemoryStore(ABC):
         agent_id: str | None = None,
     ) -> list[MemoryRecord]:
         """Return all records in the given scope."""
+
+    def list_by_operator(
+        self,
+        operators: Collection[str],
+        *,
+        user_id: str | None = None,
+        agent_id: str | None = None,
+    ) -> list[MemoryRecord]:
+        """The records in scope whose ``operator`` is one of ``operators``.
+
+        The bundled stores filter in the database, which matters for a decision check
+        in a scope with many ordinary memories. This default filters afterwards.
+        """
+        return [
+            rec for rec in self.list_by_scope(user_id=user_id, agent_id=agent_id)
+            if rec.operator in operators
+        ]
 
     @abstractmethod
     def count(

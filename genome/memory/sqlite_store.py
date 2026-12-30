@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -364,6 +364,16 @@ class SQLiteMemoryStore(MemoryStore):
         rows = self._select_scope(user_id=user_id, agent_id=agent_id)
         return [r for r in (_row_to_record(row) for row in rows) if r is not None]
 
+    def list_by_operator(
+        self,
+        operators: Collection[str],
+        *,
+        user_id: str | None = None,
+        agent_id: str | None = None,
+    ) -> list[MemoryRecord]:
+        rows = self._select_scope(user_id=user_id, agent_id=agent_id, operators=operators)
+        return [r for r in (_row_to_record(row) for row in rows) if r is not None]
+
     def count(
         self, *, user_id: str | None = None, agent_id: str | None = None
     ) -> int:
@@ -457,7 +467,12 @@ class SQLiteMemoryStore(MemoryStore):
     # ---- internal ----
 
     def _select_scope(
-        self, *, user_id: str | None, agent_id: str | None, table: str = "memories"
+        self,
+        *,
+        user_id: str | None,
+        agent_id: str | None,
+        table: str = "memories",
+        operators: Collection[str] | None = None,
     ) -> list[sqlite3.Row]:
         sql = f"SELECT * FROM {table} WHERE 1=1"
         params: list[object] = []
@@ -467,6 +482,9 @@ class SQLiteMemoryStore(MemoryStore):
         if agent_id is not None:
             sql += " AND agent_id = ?"
             params.append(agent_id)
+        if operators is not None:
+            sql += f" AND operator IN ({', '.join('?' * len(operators))})"
+            params.extend(operators)
         with self._lock:
             return self._conn.execute(sql, params).fetchall()
 

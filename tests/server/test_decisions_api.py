@@ -57,7 +57,8 @@ def test_record_get_and_list(client):
         "status", "damaged", "bot",
     )
     fetched = client.get(f"/v1/decisions/{recorded['id']}", params=ALICE).json()
-    assert fetched == {k: v for k, v in recorded.items() if k != "retry_token"}
+    tokens = {"retry_token", "revoke_token"}
+    assert fetched == {k: v for k, v in recorded.items() if k not in tokens}
     only_outcome = client.post("/v1/decisions", json={"outcome": "use Postgres", **ALICE})
     assert only_outcome.status_code == 201
 
@@ -259,3 +260,91 @@ def test_revoking_needs_the_api_key_and_a_scope(mem, monkeypatch):
     key = {"X-API-Key": "k"}
     assert guarded.post(url, json=body, headers=key).status_code in (400, 403)
     assert mem.may_retry_decision(decision.id, actor="boss")
+
+
+# Revoke tokens, replacements, deletions and the journal check
+
+
+def test_revoke_token_and_supersedes(client, mem):
+    first = _record(client, issue_retry_token=True, issue_revoke_token=True)
+    retry, revoke = first["retry_token"], first["revoke_token"]
+    assert revoke.startswith("grv_") and first["requires_revoke_token"]
+    url = f"/v1/decisions/{first['id']}"
+    later = [
+        client.post(f"{url}/revoke", json={"reason": f"x {revoke}", **ALICE, **extra})
+        for extra in ({}, {"revoke_token": retry}, {**BOB, "revoke_token": revoke})
+    ]
+    assert [r.status_code for r in later] == [403, 403, 404]
+    body = {"outcome": "new", "supersedes": first["id"], **ALICE}
+    later.append(client.post("/v1/decisions", json=body))
+    assert later[-1].status_code == 403
+    assert client.post(
+        "/v1/decisions", json={**body, **BOB, "revoke_token": revoke}
+    ).status_code == 404
+    new = client.post("/v1/decisions", json={**body, "revoke_token": revoke})
+    assert new.status_code == 201 and new.json()["supersedes"] == first["id"]
+    assert new.json()["revoke_token"] is None
+    audit = client.get(f"{url}/audit", params=ALICE)
+    assert [e["decision_id"] for e in audit.json()["superseded_by"]] == [new.json()["id"]]
+    refused = _retry(client, first["id"], retry_token=retry)
+    assert refused.status_code == 403 and new.json()["id"] in refused.json()["detail"]
+    later += [
+        new, audit, refused,
+        client.get(url, params=ALICE),
+        client.get("/v1/decisions", params=ALICE),
+        client.get(f"/v1/memories/{first['id']}", params=ALICE),
+        client.post("/v1/search", json={"query": "decision", **ALICE}),
+    ]
+    hashed = mem.store.get(first["id"]).metadata["revoke_token_hash"]
+    for response in later:
+        assert not any(s in response.text for s in (retry, revoke, hashed)), response.url
+
+
+def test_a_second_retry_is_refused_with_the_latest_id(client):
+    first = _record(client)
+    second = _retry(client, first["id"]).json()
+    refused = _retry(client, first["id"], facts={"a": "b"})
+    assert refused.status_code == 403 and second["id"] in refused.json()["detail"]
+
+
+def test_delete_a_decision_and_audit_what_is_left(client):
+    first = _record(client)
+    url = f"/v1/decisions/{first['id']}"
+    assert client.post(f"{url}/delete", json={**ALICE}).status_code == 422
+    assert client.post(f"{url}/delete", json={"reason": " ", **ALICE}).status_code == 400
+    assert client.post(f"{url}/delete", json={"reason": "x", **BOB}).status_code == 404
+    note = client.post(
+        f"{url}/delete", json={"reason": "privacy", "deleted_by": "admin", **ALICE}
+    )
+    assert note.status_code == 200 and note.json()["decision_id"] == first["id"]
+    assert client.get(url, params=ALICE).status_code == 404
+    for record_id in (first["id"], note.json()["id"]):
+        audit = f"/v1/decisions/{record_id}/audit"
+        assert client.get(audit, params=ALICE).json()["deletion"]["reason"] == "privacy"
+        assert client.get(audit, params=BOB).status_code == 404
+
+
+def test_the_journal_check(client, tmp_path):
+    assert client.get("/v1/journal/verify").json()["status"] == "not_configured"
+    with Memory(
+        embedding_provider=FakeEmbeddingProvider(dim=16), journal=tmp_path / "j",
+    ) as journaled:
+        other = TestClient(server_app.create_app(memory=journaled))
+        first = _record(other)
+        assert other.get("/v1/journal/verify").json()["status"] == "verified"
+        journaled.store.inner.delete(first["id"])
+        check = other.get("/v1/journal/verify").json()
+        assert (check["status"], check["missing"]) == ("failed", 1)
+
+
+def test_the_new_routes_need_the_api_key(mem, monkeypatch):
+    monkeypatch.setenv("GENOME_API_KEY", "secret")
+    monkeypatch.setenv("GENOME_REQUIRE_SCOPE", "1")
+    locked = TestClient(server_app.create_app(memory=mem))
+    decision = mem.record_decision("one", user_id="alice")
+    url = f"/v1/decisions/{decision.id}/delete"
+    assert locked.get("/v1/journal/verify").status_code == 401
+    assert locked.post(url, json={"reason": "x", **ALICE}).status_code == 401
+    key = {"X-API-Key": "secret"}
+    assert locked.post(url, json={"reason": "x"}, headers=key).status_code == 400
+    assert locked.post(url, json={"reason": "x", **ALICE}, headers=key).status_code == 200

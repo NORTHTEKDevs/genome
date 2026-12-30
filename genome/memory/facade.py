@@ -1675,6 +1675,9 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         fact_ids: list[str] | None = None,
         issue_retry_token: bool = False,
         retry_token: str | None = None,
+        issue_revoke_token: bool = False,
+        supersedes: str | None = None,
+        revoke_token: str | None = None,
     ):
         """Persist an immutable, signed decision and the facts it relied on.
 
@@ -1683,7 +1686,11 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         the same checks, with `decided_by` as the actor.
 
         `issue_retry_token=True` returns a secret in the result's `retry_token`, once.
-        Every retry must then pass it; only its hash is stored.
+        Every retry must then pass it; only its hash is stored. `issue_revoke_token=True`
+        does the same for `revoke_retry`, in `revoke_token`.
+
+        `supersedes=<id>` replaces a decision that cannot be retried: it revokes the old
+        chain (with its `revoke_token`, if it has one) and links the two.
         """
         from genome.memory.decisions import record_decision as _rd
         return _rd(
@@ -1692,6 +1699,8 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
             retry_authority=retry_authority, rationale=rationale, revises=revises,
             user_id=user_id, agent_id=agent_id, fact_ids=fact_ids,
             issue_retry_token=issue_retry_token, retry_token=retry_token,
+            issue_revoke_token=issue_revoke_token, supersedes=supersedes,
+            revoke_token=revoke_token,
         )
 
     def list_decisions(
@@ -1740,18 +1749,21 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
 
     def revoke_retry(
         self, decision_id: str, *, reason: str, revoked_by: str | None = None,
+        revoke_token: str | None = None,
         user_id: str | None = None, agent_id: str | None = None,
     ):
         """Withdraw retry permission for good, for a decision and its whole chain.
 
         `decision_id` is any decision in the chain. Decisions are not changed; a
         signed `RetryRevocation` is stored and returned. Revoking again changes
-        nothing and returns the first one. `revoked_by` is recorded, not checked:
-        the application must decide who may call this.
+        nothing and returns the first one. A chain recorded with a revoke token needs
+        it here. `revoked_by` is recorded, not checked: without a token, the
+        application must decide who may call this.
         """
         from genome.memory.decisions import revoke_retry as _rr
         return _rr(
             self, decision_id, reason=reason, revoked_by=revoked_by,
+            revoke_token=revoke_token,
             user_id=user_id, agent_id=agent_id,
         )
 
@@ -1759,7 +1771,8 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         self, decision_id: str, *, reason: str, deleted_by: str | None = None,
         user_id: str | None = None, agent_id: str | None = None,
     ):
-        """Delete one decision on purpose, leaving a signed record of who and why."""
+        """Permanently delete one decision and the evidence copied into it, leaving a
+        signed record of who and why. Its retries are separate decisions and stay."""
         from genome.memory.decisions import admin_delete_decision as _add
         return _add(
             self, decision_id, reason=reason, deleted_by=deleted_by,
@@ -1771,10 +1784,22 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         user_id: str | None = None, agent_id: str | None = None,
     ) -> dict[str, Any]:
         """A JSON-serializable report on a decision: its evidence, what has changed
-        since, each agent's account, its revision chain, and signature status.
-        See `genome.memory.decision_audit` for the fields."""
+        since, each agent's account, its revision chain, signature status, and whether
+        the journal, if there is one, still matches. Also takes the id of a deleted
+        decision, or of the note its deletion left. See `genome.memory.decision_audit` for the fields."""
         from genome.memory.decision_audit import decision_audit as _da
         return _da(self, decision_id, user_id=user_id, agent_id=agent_id)
+
+    def verify_journal(self):
+        """Check that the journal is unbroken and that the store still matches it.
+
+        Returns a `genome.journal.JournalCheck`; its `status` is `verified`, `failed`,
+        `inconclusive` or `not_configured`. This notices records removed from or edited
+        in the database file. It replays the whole journal, for every tenant.
+        """
+        from genome.journal import check_journal
+
+        return check_journal(self)[0]
 
     def retry_decision(
         self, decision_id: str, outcome: str, *, actor: str,
@@ -1784,8 +1809,9 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         user_id: str | None = None, agent_id: str | None = None,
     ):
         """Record a new decision; original stays intact. Requires retry authority, and
-        the decision's `retry_token` if it was recorded with one. A refusal is noted
-        for `decision_audit`."""
+        the decision's `retry_token` if it was recorded with one. A decision can be
+        retried once; after that, retry its latest retry. A refusal is noted for
+        `decision_audit`."""
         from genome.memory.decisions import retry_decision as _rtd
         return _rtd(
             self, decision_id, outcome, actor=actor, retry_token=retry_token,

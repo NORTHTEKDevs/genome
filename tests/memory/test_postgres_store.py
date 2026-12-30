@@ -180,6 +180,8 @@ def test_integration_dim_mismatch_raises_clear_error(clean_pg):
 
 @pytest.mark.skipif(not POSTGRES_DSN, reason="POSTGRES_DSN not set")
 def test_integration_a_revocation_mid_retry_wins(clean_pg, monkeypatch):
+    import threading
+
     from genome.memory.decisions import RetryAuthorityError
     from genome.memory.facade import Memory
     from tests.memory._fake_embed import FakeEmbeddingProvider
@@ -211,6 +213,29 @@ def test_integration_a_revocation_mid_retry_wins(clean_pg, monkeypatch):
         assert len(report["refused_retries"]["saved"]) == 20
         extra = report["refused_retries"]["not_saved"]
         assert (extra["count"], extra["integrity"]["status"]) == (3, "signed")
+        raced = mem.record_decision("race", retry_authority="boss", user_id="u9")
+        start, results = threading.Barrier(6), []
+
+        def attempt(who):
+            start.wait()
+            try:
+                results.append(who.retry_decision(raced.id, "x", actor="boss").id)
+            except RetryAuthorityError as exc:
+                results.append((exc.reason, exc.latest_decision_id))
+
+        threads = [threading.Thread(target=attempt, args=(m,)) for m in (mem, other) * 3]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        [winner] = [r for r in results if isinstance(r, str)]
+        assert results.count(("already_retried", winner)) == 5
+        new = mem.record_decision("new", supersedes=winner)
+        report = other.decision_audit(raced.id)
+        assert [e["decision_id"] for e in report["superseded_by"]] == [new.id]
+        note = other.admin_delete_decision(raced.id, reason="privacy")
+        assert mem.decision_audit(raced.id)["deletion"]["id"] == note.id
+        mem.reset(user_id="u9")
         hits = mem.search("refused retry of decision", limit=50)
         assert [h.id for h in hits] == [decision.id]
         mem.reset()

@@ -20,8 +20,10 @@ from collections.abc import Mapping
 from typing import Any
 
 from genome.errors import GenomeError
+from genome.memory.decision_tokens import redact_tokens
 from genome.memory.decisions import DecisionRecord, authorize_retry
 from genome.memory.entities import find_entities, find_or_create_entity
+from genome.memory.retry_control import check_supersede
 from genome.memory.schema import MemoryRecord
 from genome.memory.temporal import EntityFact
 
@@ -35,7 +37,9 @@ def _clean(text: str | None) -> str | None:
 def _clean_facts(facts: Mapping[str, FactValue] | None) -> dict[str, str]:
     """Facts as stripped text, refusing bad ones before anything is written."""
     cleaned = {
-        str(name).strip(): (value if isinstance(value, str) else json.dumps(value)).strip()
+        redact_tokens(str(name).strip()): redact_tokens(
+            (value if isinstance(value, str) else json.dumps(value)).strip()
+        )
         for name, value in (facts or {}).items()
     }
     for name, value in cleaned.items():
@@ -77,6 +81,9 @@ def record_decision_about(
     decided_by: str | None = None,
     retry_authority: str | None = None,
     issue_retry_token: bool = False,
+    issue_revoke_token: bool = False,
+    supersedes: str | None = None,
+    revoke_token: str | None = None,
     user_id: str | None = None,
     agent_id: str | None = None,
 ) -> DecisionRecord:
@@ -90,6 +97,15 @@ def record_decision_about(
         )
     evidence = _clean_facts(facts)
     about, decided_by = _clean(about), _clean(decided_by)
+    supersedes, revoke_token = _clean(supersedes), _clean(revoke_token)
+    if supersedes is not None:
+        # Before anything is written, and so that the subject is found in the tenant of
+        # the decision being replaced. record_decision checks again under its lock.
+        old, _ = check_supersede(
+            memory, supersedes,
+            revoke_token=revoke_token, user_id=user_id, agent_id=agent_id,
+        )
+        user_id, agent_id = old.user_id, old.agent_id
     if evidence and about is None:
         raise ValueError(
             "facts need about, the person, company or thing they describe, "
@@ -111,6 +127,9 @@ def record_decision_about(
         decided_by=decided_by,
         retry_authority=_clean(retry_authority),
         issue_retry_token=issue_retry_token,
+        issue_revoke_token=issue_revoke_token,
+        supersedes=supersedes,
+        revoke_token=revoke_token,
         user_id=user_id,
         agent_id=agent_id,
     )
@@ -131,7 +150,8 @@ def retry_decision_with_facts(
     """Retry a decision, saving new ``facts`` first.
 
     A refusal saves none of the facts, only a note of the attempt for the audit. The
-    exception is permission revoked in the instant after the facts were saved.
+    exception is a retry or a revocation by someone else in the instant after the facts
+    were saved.
     """
     outcome, actor = outcome.strip(), actor.strip()
     if not outcome or not actor:
@@ -151,12 +171,6 @@ def retry_decision_with_facts(
                 "the original decision has no subject (about), so facts cannot be attached",
                 hint="Put them in rationale instead.",
             )
-    elif memory.store.get(original.entity_id) is None:
-        raise GenomeError(
-            "what this decision was about has been deleted from memory, so it can no "
-            "longer be retried",
-            hint="Record a new decision instead.",
-        )
     else:
         _save_facts(
             memory, original.entity_id, evidence,
