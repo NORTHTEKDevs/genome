@@ -10,6 +10,8 @@ The Memory facade sits on top of this and handles embedding / extraction / synth
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import numpy as np
 
@@ -45,6 +47,18 @@ class MemoryStore(ABC):
     @abstractmethod
     def delete(self, memory_id: str) -> bool:
         """Delete a record for good, from history too. True if something was deleted."""
+
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        """Run the enclosed calls as one step that no other such step can interleave.
+
+        For check-then-write sequences whose answer must still hold when the write
+        lands. The bundled stores exclude other processes on the same database too,
+        and undo the enclosed writes if the block raises. This default does neither:
+        with a store that does not override it, only threads sharing one ``Memory``
+        are kept apart. Keep the block short, and do no embedding inside it.
+        """
+        yield
 
     # ---- history of removed records ----
     #

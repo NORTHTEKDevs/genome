@@ -13,6 +13,7 @@ import pytest
 from genome.mcp import server
 from genome.memory.entities import find_or_create_entity
 from genome.memory.facade import Memory
+from tests._decision_counts import count_without_refusals
 from tests.memory._fake_embed import FakeEmbeddingProvider
 
 
@@ -119,12 +120,12 @@ def test_new_facts_are_cited_even_when_the_original_was_about_the_past(mem):
 @pytest.mark.parametrize("granted,actor", [("manager", "support-bot"), ("", "manager")])
 def test_retry_without_authority_changes_nothing(mem, granted, actor):
     decision_id = _refund(retry_authority=granted)
-    before = mem.count()
+    before = count_without_refusals(mem)
     reply = server.retry_decision(
         decision_id, "deny", actor=actor, facts={"status": "used"}, user_id="alice"
     )
     assert reply.startswith("Retry refused")
-    assert mem.count() == before
+    assert count_without_refusals(mem) == before
 
 
 def test_facts_on_a_decision_with_no_subject_are_refused(mem):

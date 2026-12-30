@@ -33,10 +33,13 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import numpy as np
 
+from genome.memory.decision_integrity import UNSEARCHABLE_OPERATORS
 from genome.memory.graph import MemoryEdge
 from genome.memory.schema import (
     MemoryRecord,
@@ -115,6 +118,9 @@ CREATE INDEX IF NOT EXISTS idx_edges_from ON edges (from_id, relation);
 CREATE INDEX IF NOT EXISTS idx_edges_to ON edges (to_id, relation);
 """
 
+#: Advisory lock held by ``exclusive``. Any constant works, if every client uses it.
+_EXCLUSIVE_LOCK_ID = 0x67656E6F6D65  # "genome"
+
 _COLUMNS = (
     "id, content, embedding, user_id, agent_id, created_at, "
     "accessed_at, access_count, parents, operator, metadata"
@@ -156,12 +162,22 @@ class PostgresMemoryStore(MemoryStore):
         # once. Serialize every operation behind this lock to avoid protocol
         # corruption / silent data loss. Per-connection latency is unchanged
         # for the single-threaded case.
-        self._lock = threading.Lock()
+        # Re-entrant, so the calls inside ``exclusive`` can take it again.
+        self._lock = threading.RLock()
         try:
             self._ensure_schema()
         except Exception:
             self._conn.close()
             raise
+
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        # An advisory lock rather than row locks: the block may depend on a row that
+        # does not exist yet. It excludes other ``exclusive`` blocks, not plain
+        # writes, and is released when the transaction ends.
+        with self._lock, self._conn.transaction():
+            self._conn.execute("SELECT pg_advisory_xact_lock(%s)", (_EXCLUSIVE_LOCK_ID,))
+            yield
 
     def _ensure_schema(self) -> None:
         try:
@@ -376,8 +392,8 @@ class PostgresMemoryStore(MemoryStore):
         exclude_ids: set[str] | None = None,
     ) -> list[SearchResult]:
         # Build WHERE clause and its params
-        where_parts: list[str] = []
-        where_params: list[object] = []
+        where_parts: list[str] = ["(operator IS NULL OR operator != ALL(%s))"]
+        where_params: list[object] = [sorted(UNSEARCHABLE_OPERATORS)]
         if user_id is not None:
             where_parts.append("user_id = %s")
             where_params.append(user_id)
@@ -387,7 +403,7 @@ class PostgresMemoryStore(MemoryStore):
         if exclude_ids:
             where_parts.append("id != ALL(%s)")
             where_params.append(list(exclude_ids))
-        where_sql = " WHERE " + " AND ".join(where_parts) if where_parts else ""
+        where_sql = " WHERE " + " AND ".join(where_parts)
 
         q_arr = query_embedding.astype(np.float32)
         assert_finite_embedding(q_arr, where="search query_embedding")
@@ -395,7 +411,7 @@ class PostgresMemoryStore(MemoryStore):
 
         # Parameter order MUST match placeholder order in SQL:
         #   1. %s::vector in SELECT (similarity column)
-        #   2. %s in WHERE clauses (user_id, agent_id, exclude_ids)
+        #   2. %s in WHERE clauses (operator, user_id, agent_id, exclude_ids)
         #   3. %s::vector in ORDER BY
         #   4. %s in LIMIT
         ordered_params = [vec_lit, *where_params, vec_lit, limit]

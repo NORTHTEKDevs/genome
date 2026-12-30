@@ -26,6 +26,7 @@ from genome.memory.decisions import (
 from genome.memory.entities import ENTITY_OPERATOR
 from genome.memory.facade import Memory
 from genome.memory.schema import MemoryRecord
+from tests._decision_counts import count_without_refusals
 from tests.memory._fake_embed import FakeEmbeddingProvider
 
 KEY = b"decision-key"
@@ -406,13 +407,13 @@ def test_revises_works_through_the_module_function_with_matching_arguments(decid
 @pytest.mark.parametrize("decided_by", [None, "", "a"])
 def test_revises_needs_a_decided_by_with_retry_authority(decided, decided_by):
     mem, *_, decision = decided
-    before = mem.count()
+    before = count_without_refusals(mem)
     with pytest.raises(RetryAuthorityError):
         # Naming yourself as the new authority does not grant it.
         mem.record_decision(
             "reject", revises=decision.id, decided_by=decided_by, retry_authority=decided_by
         )
-    assert mem.count() == before
+    assert count_without_refusals(mem) == before
 
 
 def test_revises_is_refused_when_nobody_was_granted_retry(mem):

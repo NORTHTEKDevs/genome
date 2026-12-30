@@ -142,6 +142,24 @@ class RetryDecisionRequest(BaseModel):
     agent_id: str | None = Field(default=None, max_length=_MAX_ID_LEN)
 
 
+class RevokeRetryRequest(BaseModel):
+    reason: str = Field(..., min_length=1, max_length=_MAX_NOTE_LEN)
+    revoked_by: str | None = Field(default=None, max_length=_MAX_ID_LEN)
+    user_id: str | None = Field(default=None, max_length=_MAX_ID_LEN)
+    agent_id: str | None = Field(default=None, max_length=_MAX_ID_LEN)
+
+
+class RetryRevocationOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    decision_id: str
+    """The first decision of the chain, whichever one was named in the request."""
+    reason: str
+    revoked_by: str | None
+    revoked_at: float
+
+
 class EvidenceOut(BaseModel):
     """One fact as it stood when a decision was recorded."""
     fact_id: str

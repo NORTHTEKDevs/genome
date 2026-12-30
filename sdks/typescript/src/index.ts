@@ -155,6 +155,22 @@ export interface RetryDecisionRequest extends Scope {
   rationale?: string;
 }
 
+export interface RevokeRetryRequest extends Scope {
+  reason: string;
+  /** Recorded as given; the server does not check it. */
+  revokedBy?: string;
+}
+
+/** The withdrawal of retry permission for a decision and every retry of it. */
+export interface RetryRevocation {
+  id: string;
+  /** The chain's first decision, whichever one was named in the call. */
+  decision_id: string;
+  reason: string;
+  revoked_by: string | null;
+  revoked_at: number;
+}
+
 /** One fact as it stood when a decision was recorded. Times are Unix seconds. */
 export interface DecisionEvidence {
   fact_id: string;
@@ -193,6 +209,8 @@ export interface RecordedDecision extends Decision {
 }
 
 export interface DecisionAudit {
+  /** The main points in plain sentences, for people. The wording may change. */
+  summary: string[];
   report_version: number;
   generated_at: number;
   decision_id: string;
@@ -201,6 +219,13 @@ export interface DecisionAudit {
   changes: Record<string, unknown> | null;
   agents: Record<string, unknown> | null;
   revision_chain: Array<Record<string, unknown>>;
+  /** Set once retry permission was revoked for the chain. */
+  retry_revocation: Record<string, unknown> | null;
+  /** Refused attempts: the first ones in full, and a count of the rest. */
+  refused_retries: {
+    saved: Array<Record<string, unknown>>;
+    not_saved: Record<string, unknown> | null;
+  };
 }
 
 export interface Fact extends DecisionEvidence {
@@ -534,7 +559,8 @@ export class Memory {
 
   /**
    * Decide again; the original is kept. Throws `GenomeError` with status 403 when
-   * `actor` or `retryToken` is not the one the original requires.
+   * `actor` or `retryToken` is not the one the original requires, or when retry
+   * permission was revoked.
    */
   async retryDecision(decisionId: string, req: RetryDecisionRequest): Promise<Decision> {
     return this.request<Decision>(
@@ -546,6 +572,24 @@ export class Memory {
           retry_token: req.retryToken,
           facts: req.facts,
           rationale: req.rationale,
+          user_id: req.userId,
+          agent_id: req.agentId,
+        },
+      },
+    );
+  }
+
+  /**
+   * Withdraw retry permission for good, for a decision and every retry of it.
+   * Revoking again changes nothing and returns the first revocation.
+   */
+  async revokeRetry(decisionId: string, req: RevokeRetryRequest): Promise<RetryRevocation> {
+    return this.request<RetryRevocation>(
+      "POST", `/v1/decisions/${encodeURIComponent(decisionId)}/revoke`,
+      {
+        body: {
+          reason: req.reason,
+          revoked_by: req.revokedBy,
           user_id: req.userId,
           agent_id: req.agentId,
         },

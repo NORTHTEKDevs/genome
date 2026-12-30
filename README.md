@@ -160,7 +160,8 @@ Run `genome-mcp --print-config` and paste what it prints instead: the same block
 paths. [Details ↓](#use-it-as-an-mcp-server-fully-local-memory-for-any-agent)
 
 Tools the agent gets: **`remember`**, **`recall`**, **`forget`**, **`reset_memories`**,
-**`record_decision`**, **`retry_decision`**, **`audit_decision`**, **`facts_known_at`**.
+**`record_decision`**, **`retry_decision`**, **`revoke_retry`**, **`audit_decision`**,
+**`facts_known_at`**.
 Memories persist locally in `~/.genome/memories.db`. [Full MCP details ↓](#use-it-as-an-mcp-server-fully-local-memory-for-any-agent)
 
 ## GENOME vs Mem0 at a glance
@@ -294,6 +295,15 @@ LLM-ingest memory system cannot do in principle:
   m.retry_decision(decision.id, "deny refund", actor="manager", retry_token=token)
   ```
 
+- **Retries you can stop.** One call withdraws the permission for a decision and every
+  retry of it, for good, even from someone holding the token. The audit shows who
+  stopped them, and who tried and was refused:
+
+  ```python
+  m.revoke_retry(decision.id, reason="case closed", revoked_by="legal")
+  m.decision_audit(decision.id)["refused_retries"]
+  ```
+
 - **A neutral benchmark harness** (`benchmarks/neutral/`): run GENOME, Mem0, and a
   full-context baseline through the same responder, judge, and embedder, with a
   pairwise McNemar matrix and a full-disclosure block. GENOME is one row in the
@@ -406,7 +416,7 @@ Settings > Developer > Edit Config) and restart the app.
 Tools the agent gets: **`remember`** (store a fact/preference, local + 0 LLM), **`recall`**
 (semantic search), **`forget`** (delete the memory matching a query; `erase=true` keeps no
 history), **`reset_memories`** (erase everything stored for a user, decisions included), and
-[four decision and history tools](#decisions-over-mcp).
+[five decision and history tools](#decisions-over-mcp).
 Memories persist in `~/.genome/memories.db` (override with the
 `GENOME_MCP_DB` env var). Run standalone with `genome-mcp` or `python -m genome.mcp.server`.
 
@@ -416,7 +426,9 @@ Memories persist in `~/.genome/memories.db` (override with the
 |---|---|
 | `record_decision(outcome, about, facts, rationale, decided_by, retry_authority, issue_retry_token)` | Save a decision and the facts behind it. Only `outcome` is required. Returns a `decision_id`, and a `retry_token` if asked. |
 | `retry_decision(decision_id, outcome, actor, facts, rationale, retry_token)` | Decide again. Only the decision's `retry_authority` may, with its token if it has one; the original is kept. |
-| `audit_decision(decision_id)` | Explain it: a JSON report with the original evidence, what has changed since, who disagrees, and every retry. |
+| `revoke_retry(decision_id, reason, revoked_by)` | Permanently stop retries of a decision and of every retry of it. |
+| `audit_decision(about)` | Find decisions: every one about something, newest first, with its id and who may retry it. |
+| `audit_decision(decision_id)` | Explain one: a plain-language `summary`, then a JSON report with the original evidence, what has changed since, who disagrees, every retry, and any that were stopped or refused. |
 | `facts_known_at(about, known_at)` | The facts on file about something, now or at a past date, including ones forgotten since. |
 
 ```text
@@ -424,16 +436,39 @@ record_decision(outcome="approve refund", about="order 1042", facts={"status": "
                 decided_by="support-bot", retry_authority="manager")
 retry_decision(decision_id="dec_...", outcome="deny refund", actor="manager",
                facts={"status": "used"})
+revoke_retry(decision_id="dec_...", reason="case closed", revoked_by="legal")
+audit_decision(about="order 1042")
 audit_decision(decision_id="dec_...")
 facts_known_at(about="order 1042", known_at="2026-12-01")
 ```
 
-Each also takes `user_id` and never sees another user's decisions. `recall` shows the
-`decision_id` of any decision it finds. `forget` will not delete a decision;
+#### Using decisions with an AI agent
+
+The server explains this flow to the agent when it connects, so you can ask in your own words:
+
+1. **"What have we decided about order 1042?"** The agent calls `audit_decision(about=...)`. In
+   clients that show MCP prompts, `review_decisions` asks for the same thing in one step.
+2. **"Approve the refund, and record why. Only Dana may change it."** It calls
+   `record_decision` with `retry_authority="Dana"`. Name that person now: it cannot be added
+   later, and without it the decision is final. The reply gives the `decision_id`.
+3. **"Why did we do that?"** `audit_decision(decision_id=...)` starts with a `summary`: what was
+   decided, by whom and when, what has changed since, and who may still change it.
+4. **"Dana wants to deny it instead."** `retry_decision` records a new decision and keeps the
+   first one. A refused retry says who may do it, and what to do instead.
+5. **"Case closed, no more changes."** `revoke_retry` is permanent, for that decision and every
+   retry of it. Nobody can undo it.
+
+Use the same subject name each time ("order 1042", capital letters do not matter). If you asked
+for a `retry_token`, save it yourself: it is shown once and cannot be recovered.
+
+Each tool also takes `user_id` and never sees another user's decisions. `recall` shows the
+`decision_id` of any decision it finds, what it is about, and who may retry it. `forget` will not delete a decision;
 `reset_memories` erases a user completely. The names in `actor` and `user_id` are taken at
 the client's word, so these checks guard against mistakes, not against a hostile client. For
 retries, `issue_retry_token=true` closes that gap: the token appears once in the reply, so
-keep it away from agents that should not retry. Set `GENOME_DECISION_KEY` to sign decisions.
+keep it away from agents that should not retry. Any client of the server can call
+`revoke_retry`: it can only take permission away, but it cannot be undone, so remove the
+tool in your client if an agent should not have it. Set `GENOME_DECISION_KEY` to sign decisions.
 
 ## Run it as an HTTP API
 

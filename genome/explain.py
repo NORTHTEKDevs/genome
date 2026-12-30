@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from genome.firewall import is_quarantined
+from genome.memory.decision_integrity import UNSEARCHABLE_OPERATORS
 
 
 @dataclass(frozen=True)
@@ -85,7 +86,10 @@ def explain_search(
     if mode not in {"dense", "hybrid"}:
         raise ValueError(f"explain_search supports dense/hybrid, got {mode!r}")
 
-    in_scope = memory.store.list_by_scope(user_id=user_id, agent_id=agent_id)
+    in_scope = [
+        rec for rec in memory.store.list_by_scope(user_id=user_id, agent_id=agent_id)
+        if rec.operator not in UNSEARCHABLE_OPERATORS
+    ]
     by_id = {rec.id: rec for rec in in_scope}
     caller_excluded = set(exclude_ids or set())
 

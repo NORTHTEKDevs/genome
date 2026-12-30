@@ -82,6 +82,20 @@ test("a refused retry throws with status 403", async () => {
   );
 });
 
+test("revokeRetry POSTs the reason and author to the decision", async () => {
+  const { fetch, calls } = mockFetch({ body: { id: "dec_r", decision_id: "dec_1" } });
+  const mem = new Memory({ baseUrl: "http://x", fetch });
+  const revocation = await mem.revokeRetry("dec_2", {
+    reason: "case closed", revokedBy: "legal", userId: "alice",
+  });
+  assert.equal(revocation.decision_id, "dec_1");
+  assert.equal(calls[0]!.init.method, "POST");
+  assert.equal(calls[0]!.url, "http://x/v1/decisions/dec_2/revoke");
+  assert.deepEqual(JSON.parse(calls[0]!.init.body as string), {
+    reason: "case closed", revoked_by: "legal", user_id: "alice",
+  });
+});
+
 test("decision and history reads use the right paths and scope", async () => {
   const { fetch, calls } = mockFetch({ body: [] });
   const mem = new Memory({ baseUrl: "http://x", fetch });

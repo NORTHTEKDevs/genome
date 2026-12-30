@@ -16,10 +16,13 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
 
+from genome.memory.decision_integrity import UNSEARCHABLE_OPERATORS
 from genome.memory.graph import MemoryEdge
 from genome.memory.schema import (
     MemoryRecord,
@@ -109,7 +112,9 @@ class SQLiteMemoryStore(MemoryStore):
         # transaction is active").
         self._conn = sqlite3.connect(self.path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._lock = threading.Lock()
+        # Re-entrant, so the calls inside ``exclusive`` can take it again.
+        self._lock = threading.RLock()
+        self._in_exclusive = False
         with self._lock:
             self._conn.executescript(SCHEMA_SQL)
             self._conn.commit()
@@ -117,6 +122,32 @@ class SQLiteMemoryStore(MemoryStore):
         # dim mismatch (e.g. user opened a MiniLM-built file with an OpenAI
         # provider). None means "no rows yet, accept whatever dim arrives first."
         self._existing_dim: int | None = self._sniff_existing_dim()
+
+    def _commit(self) -> None:
+        """End a write, unless ``exclusive`` is holding the transaction open."""
+        if not self._in_exclusive:
+            self._conn.commit()
+
+    @contextmanager
+    def exclusive(self) -> Iterator[None]:
+        with self._lock:
+            if self._in_exclusive:
+                yield
+                return
+            # A write that failed can leave its empty transaction open.
+            self._conn.commit()
+            # IMMEDIATE takes the write lock before the first read, so what the block
+            # reads cannot be changed by another process until it commits.
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._in_exclusive = True
+            try:
+                yield
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+            finally:
+                self._in_exclusive = False
 
     def _sniff_existing_dim(self) -> int | None:
         """Read one row's embedding_dim if any rows exist. Used to detect
@@ -166,7 +197,7 @@ class SQLiteMemoryStore(MemoryStore):
                     json.dumps(record.metadata),
                 ),
             )
-            self._conn.commit()
+            self._commit()
         return record
 
     def get(self, memory_id: str) -> MemoryRecord | None:
@@ -222,7 +253,7 @@ class SQLiteMemoryStore(MemoryStore):
                     memory_id,
                 ),
             )
-            self._conn.commit()
+            self._commit()
             updated_row = self._conn.execute(
                 "SELECT * FROM memories WHERE id = ?", (memory_id,)
             ).fetchone()
@@ -241,13 +272,13 @@ class SQLiteMemoryStore(MemoryStore):
             kept = self._conn.execute(
                 "DELETE FROM retired_memories WHERE id = ?", (memory_id,)
             )
-            self._conn.commit()
+            self._commit()
         return live.rowcount + kept.rowcount > 0
 
     def retire(self, memory_id: str, *, at: float) -> bool:
-        # `with self._conn` makes the move one transaction: a crash leaves the record
-        # either live or in history, never in both or neither.
-        with self._lock, self._conn:
+        # One transaction: a crash leaves the record either live or in history, never
+        # in both or neither.
+        with self.exclusive():
             record = _row_to_record(self._conn.execute(
                 "SELECT * FROM memories WHERE id = ?", (memory_id,)
             ).fetchone())
@@ -311,7 +342,7 @@ class SQLiteMemoryStore(MemoryStore):
 
         scored: list[tuple[float, MemoryRecord]] = []
         for row in rows:
-            if row["id"] in exclude:
+            if row["id"] in exclude or row["operator"] in UNSEARCHABLE_OPERATORS:
                 continue
             rec = _row_to_record(row)
             if rec is None:
@@ -344,7 +375,7 @@ class SQLiteMemoryStore(MemoryStore):
                 "UPDATE memories SET accessed_at = ?, access_count = access_count + 1 WHERE id = ?",
                 (_now(), memory_id),
             )
-            self._conn.commit()
+            self._commit()
 
     def close(self) -> None:
         self._conn.close()
@@ -368,7 +399,7 @@ class SQLiteMemoryStore(MemoryStore):
                     json.dumps(edge.metadata),
                 ),
             )
-            self._conn.commit()
+            self._commit()
         return edge
 
     def get_edge(self, edge_id: str) -> MemoryEdge | None:
@@ -381,7 +412,7 @@ class SQLiteMemoryStore(MemoryStore):
     def delete_edge(self, edge_id: str) -> bool:
         with self._lock:
             cur = self._conn.execute("DELETE FROM edges WHERE id = ?", (edge_id,))
-            self._conn.commit()
+            self._commit()
         return cur.rowcount > 0
 
     def edges_from(
@@ -420,7 +451,7 @@ class SQLiteMemoryStore(MemoryStore):
                 "DELETE FROM edges WHERE from_id = ? OR to_id = ?",
                 (memory_id, memory_id),
             )
-            self._conn.commit()
+            self._commit()
         return cur.rowcount
 
     # ---- internal ----

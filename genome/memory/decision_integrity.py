@@ -28,6 +28,7 @@ an unsigned one under a new id. The journal covers those.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import hmac
 import json
@@ -43,6 +44,23 @@ from genome.memory.schema import MemoryRecord
 
 SIGNATURE_FIELD = "signature"
 SNAPSHOT_HASH_FIELD = "snapshot_hash"
+
+DECISION_OPERATOR = "decision"
+#: What admin_delete_decision leaves behind: who removed which decision, and why.
+DECISION_DELETION_OPERATOR = "decision_deletion"
+RETRY_REVOCATION_OPERATOR = "retry_revocation"
+RETRY_REFUSAL_OPERATOR = "retry_refusal"
+RETRY_REFUSAL_COUNT_OPERATOR = "retry_refusal_count"
+
+#: Record types that no search returns. A refused caller causes some of these to be
+#: written, so returning them would let that caller put text into an agent's recall.
+UNSEARCHABLE_OPERATORS = frozenset({
+    RETRY_REVOCATION_OPERATOR, RETRY_REFUSAL_OPERATOR, RETRY_REFUSAL_COUNT_OPERATOR,
+})
+#: Record types that only the decision modules may write or remove.
+PROTECTED_DECISION_OPERATORS = UNSEARCHABLE_OPERATORS | {
+    DECISION_OPERATOR, DECISION_DELETION_OPERATOR,
+}
 
 _HMAC = "hmac-sha256"
 _DIGEST = "sha256"
@@ -132,12 +150,18 @@ def new_signed_record(
     metadata: dict[str, Any],
     user_id: str | None,
     agent_id: str | None,
+    purpose: str | None = None,
 ) -> MemoryRecord:
-    """Build a record carrying the strongest signature this Memory can make."""
+    """Build a record carrying the strongest signature this Memory can make.
+
+    With ``purpose`` the id is derived from it instead of random, so the store can
+    hold only one such record and ``find_by_purpose`` finds it without a scan.
+    """
     keys = _keys(memory)
     algorithm = _HMAC if keys else _DIGEST
     record = MemoryRecord(
-        id=f"{_ID_PREFIXES[algorithm]}{uuid.uuid4().hex[:16]}",
+        id=_ID_PREFIXES[algorithm]
+        + (uuid.uuid4().hex[:16] if purpose is None else _purpose_digest(purpose)),
         content=content,
         embedding=np.asarray(embedding, dtype=np.float32),
         user_id=user_id,
@@ -150,6 +174,38 @@ def new_signed_record(
         "value": _signature(record, algorithm, keys[0] if keys else None),
     }
     return record
+
+
+def _purpose_digest(purpose: str) -> str:
+    return hashlib.sha256(purpose.encode("utf-8")).hexdigest()[:32]
+
+
+def find_by_purpose(memory: Any, purpose: str) -> MemoryRecord | None:
+    """The record ``new_signed_record`` built for ``purpose``, signed or digest-only.
+
+    Both ids are tried: the record may have been written with a key this Memory does
+    not have, or before one was configured.
+    """
+    for prefix in _ID_PREFIXES.values():
+        if (record := memory.store.get(prefix + _purpose_digest(purpose))) is not None:
+            return record
+    return None
+
+
+def resigned_metadata(
+    memory: Any, record: MemoryRecord, metadata: dict[str, Any]
+) -> dict[str, Any]:
+    """``metadata`` signed for an existing record, with the protection its id names.
+
+    The caller has already verified ``record``; signing an altered one would hide it.
+    """
+    is_hmac = record.id.startswith(_ID_PREFIXES[_HMAC])
+    algorithm = _HMAC if is_hmac else _DIGEST
+    body = {**metadata, SNAPSHOT_HASH_FIELD: snapshot_hash(metadata)}
+    body.pop(SIGNATURE_FIELD, None)
+    unsigned = dataclasses.replace(record, metadata=body)
+    value = _signature(unsigned, algorithm, _keys(memory)[0] if is_hmac else None)
+    return {**body, SIGNATURE_FIELD: {"algorithm": algorithm, "value": value}}
 
 
 def check_integrity(memory: Any, record: MemoryRecord) -> DecisionIntegrity:
@@ -206,10 +262,19 @@ def require_integrity(memory: Any, record: MemoryRecord) -> DecisionIntegrity:
 
 
 __all__ = [
+    "DECISION_DELETION_OPERATOR",
+    "DECISION_OPERATOR",
+    "PROTECTED_DECISION_OPERATORS",
+    "RETRY_REFUSAL_COUNT_OPERATOR",
+    "RETRY_REFUSAL_OPERATOR",
+    "RETRY_REVOCATION_OPERATOR",
+    "UNSEARCHABLE_OPERATORS",
     "DecisionIntegrity",
     "DecisionIntegrityError",
     "check_integrity",
     "decision_key_from_env",
+    "find_by_purpose",
     "new_signed_record",
     "require_integrity",
+    "resigned_metadata",
 ]

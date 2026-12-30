@@ -96,6 +96,8 @@ await mem.retryDecision(decision.id, {
   retryToken: decision.retry_token!,
   userId: "alice",
 });
+// Stop all further retries, even with the token. Permanent.
+await mem.revokeRetry(decision.id, { reason: "case closed", revokedBy: "legal", userId: "alice" });
 const audit = await mem.auditDecision(decision.id, { userId: "alice" });
 
 // What was on file about the order at that moment, including facts deleted since
@@ -133,6 +135,7 @@ All methods are async. Full type definitions ship with the package.
 | `mem.related(id, { relation?, direction?, userId?, agentId? })` | `GET /v1/memories/:id/related` |
 | `mem.recordDecision({ outcome, about?, facts?, issueRetryToken?, ... })` | `POST /v1/decisions` |
 | `mem.retryDecision(id, { outcome, actor, retryToken?, ... })` | `POST /v1/decisions/:id/retry` |
+| `mem.revokeRetry(id, { reason, revokedBy?, userId?, agentId? })` | `POST /v1/decisions/:id/revoke` |
 | `mem.listDecisions({ about?, limit?, userId?, agentId? })` | `GET /v1/decisions` |
 | `mem.getDecision(id, { userId?, agentId? })` | `GET /v1/decisions/:id` |
 | `mem.auditDecision(id, { userId?, agentId? })` | `GET /v1/decisions/:id/audit` |
