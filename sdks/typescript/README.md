@@ -153,6 +153,8 @@ All methods are async. Full type definitions ship with the package.
 | `mem.related(id, { relation?, direction?, userId?, agentId? })` | `GET /v1/memories/:id/related` |
 | `mem.recordDecision({ outcome, about?, facts?, issueRetryToken?, issueRevokeToken?, supersedes?, ... })` | `POST /v1/decisions` |
 | `mem.retryDecision(id, { outcome, actor, retryToken?, ... })` | `POST /v1/decisions/:id/retry` |
+| `mem.checkRetryExecution(id, { actor, retryToken?, userId?, agentId? })` | `POST /v1/decisions/:id/retry-check` |
+| `mem.claimRetry(id, { outcome, actor, retryToken?, rationale?, userId?, agentId? })` | `POST /v1/decisions/:id/retry-claim` |
 | `mem.revokeRetry(id, { reason, revokedBy?, revokeToken?, userId?, agentId? })` | `POST /v1/decisions/:id/revoke` |
 | `mem.adminDeleteDecision(id, { reason, deletedBy?, userId?, agentId? })` | `POST /v1/decisions/:id/delete` |
 | `mem.verifyJournal()` | `GET /v1/journal/verify` |

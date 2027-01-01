@@ -147,7 +147,9 @@ Relation constants: `SUPERSEDES`, `CONTRADICTS`, `DERIVED_FROM`, `RELATES_TO`, `
 | `list_decisions(*, entity_id, user_id, agent_id, limit)` | Decisions in scope, newest first. A retry names its original in `revises`. An altered record is listed with `integrity="invalid"` and none of its contents. |
 | `explain_decision(decision_id, *, revised=False, ...)` | Original evidence, or (`revised=True`) what is now known about the decision's own point in time. The record is unchanged either way. |
 | `retry_decision(decision_id, outcome, *, actor, retry_token, fact_ids, ...)` | New decision linked to the original. Only `retry_authority` may retry, with the [retry token](#retry-tokens) if there is one; anyone else gets `RetryAuthorityError`. A decision can be [retried once](#one-retry-per-decision). The recommended way to revise a decision. |
-| `may_retry_decision(decision_id, *, actor, retry_token, user_id, agent_id) -> bool` | Whether `actor` may retry, with that token if one is needed. False outside the given scope, once it has been retried, and once its subject is deleted. |
+| `may_retry_decision(decision_id, *, actor, retry_token, user_id, agent_id) -> bool` | Whether `actor` may retry, with that token if one is needed. False outside the given scope, once it has been retried, once its subject is deleted, or when `retry_integrity` blocks it. |
+| `check_retry_execution(decision_id, *, actor, retry_token, user_id, agent_id) -> dict` | Read-only snapshot combining retry authority and keyed-journal verification. Always strict (requires a verified keyed journal). Does not reserve the retry. |
+| `claim_retry(decision_id, outcome, *, actor, retry_token, rationale, valid_at, fact_ids, ...)` | Atomically verify retry authority + keyed journal and record one retry. Always strict. Use the returned decision's `id` as an idempotency key for external actions. |
 | `revoke_retry(decision_id, *, reason, revoked_by, revoke_token, user_id, agent_id)` | Permanently stop retries of a decision and of every retry of it. Returns a `RetryRevocation`. [Details](#revoking-retries). |
 | `decision_audit(decision_id, ...) -> dict` | JSON-serializable report: a `summary` in plain sentences (for reading, not parsing), evidence, changes since, each agent's account, revision chain, [revoked and refused retries](#refused-retries), `splits`, `supersedes` and `superseded_by`, signature status, and the [journal check](#checking-the-journal). Also takes the id of a deleted decision, or of its deletion note, and then `deletion` says who deleted it and why. |
 | `admin_delete_decision(decision_id, *, reason, deleted_by, ...)` | **Permanently** delete one decision with its evidence, and leave a signed note of who and why. Other decisions in the chain keep their own copies. |
@@ -360,8 +362,22 @@ it, without loading a model, and compares the result with the store:
 over all tenants. `decision_audit` runs the same check and returns it as `journal`, with the
 records of that decision's own chain in `affected`. If it fails, `summary` says so.
 
-- **It reports, it does not block.** If someone deletes a revocation from the database file,
-  the audit warns, but a retry can succeed. Check before relying on a decision that matters.
+- **Retry integrity gate (`retry_integrity`).** `Memory(..., retry_integrity="auto" | "warn" | "require")`
+  (or `GENOME_RETRY_INTEGRITY` on the MCP/HTTP servers) controls whether retries fail closed on
+  journal problems. Under `auto` (default), configuring a keyed journal enforces the gate on
+  `retry_decision`, `record_decision(revises=...)`, `authorize_retry`, and `may_retry_decision`,
+  refusing with `RetryAuthorityError(reason="journal_integrity_failed")` and saving the refusal.
+  Caller identity and `retry_token` are checked first so unauthorized callers do not learn journal
+  status. Reads, `decision_audit`, and `revoke_retry` stay available. Under `require`, retries also
+  refuse with `reason="journal_key_missing"` if no keyed journal is configured (use `require` when
+  mandatory, because `auto` cannot detect a store reopened without `journal=...`). Under `warn`,
+  retries behave as warning-only. `check_retry_execution` and `claim_retry` are always strict.
+- **External actions and locking.** `claim_retry` checks authority + keyed journal and writes the
+  retry inside `chain_lock`, so only one concurrent caller succeeds. External side effects still run
+  after the commit: pass the returned decision `id` as an idempotency key. On SQLite, `exclusive()`
+  blocks all other writers; on Postgres, the advisory transaction lock excludes other `exclusive()`
+  blocks, not plain writes. Because `verify_journal()` checks the entire store, any mismatch blocks
+  retries across all tenants until repaired.
 - Without a key, someone who can write to the journal can recompute it.
 - Cutting lines off the end of the journal and removing the same records from the database
   is not detected. Keep a copy of the journal elsewhere if that matters.
@@ -509,6 +525,8 @@ Environment variables:
 - `GENOME_JOURNAL`: path of a file that records every change, which audits and
   `/v1/journal/verify` [check the store against](#checking-the-journal)
 - `GENOME_JOURNAL_KEY`: if set, makes that file unforgeable. An error without `GENOME_JOURNAL`.
+- `GENOME_RETRY_INTEGRITY`: operator-only retry gate policy: `auto` (default: enforce when
+  keyed journal is configured), `warn` (report only), or `require` (always require keyed journal)
 - `GENOME_RECALL_MIN_TRUST`: arms the memory firewall. An integer trust tier
   (`0`=web, `1`=tool, `2`=agent, `3`=user, `4`=system); memories below it are
   held out of `/v1/search` and readable only through `/v1/search/quarantined`.
@@ -534,7 +552,13 @@ REST endpoints:
   `supersedes`, `revoke_token`
 - `POST /v1/decisions/{id}/retry` -- decide again: `outcome` and `actor` (required),
   `retry_token`, `facts`, `rationale`. `403` without the authority or token, once
-  revoked, already retried, or when the subject was deleted
+  revoked, already retried, when the subject was deleted, or when `retry_integrity` blocks it
+- `POST /v1/decisions/{id}/retry-check` -- read-only strict check combining retry authority and
+  keyed-journal integrity (`actor`, optional `retry_token`). Always requires a verified keyed
+  journal; uses POST so tokens stay out of URLs
+- `POST /v1/decisions/{id}/retry-claim` -- atomic strict verify-and-record (`outcome`, `actor`,
+  optional `retry_token`, `rationale`). `201` with the new decision (use its `id` as the
+  idempotency key for external actions), `403` on refusal
 - `POST /v1/decisions/{id}/revoke` -- [stop all further retries](#revoking-retries):
   `reason` (required), `revoked_by`, `revoke_token`
 - `POST /v1/decisions/{id}/delete` -- **permanently delete** a decision with its evidence:

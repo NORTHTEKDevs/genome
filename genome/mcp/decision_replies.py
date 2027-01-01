@@ -40,8 +40,12 @@ retry_authority to whoever may change it later. With neither that nor issue_retr
 is final.
 3. Explain one: audit_decision(decision_id). Start with "summary" in the reply.
 4. Change one: retry_decision(decision_id, outcome, actor). The original is kept. Each \
-decision can be retried once; after that, retry the newest one. If it is refused, tell the \
-user why. Never retry under a name you are not acting for.
+decision can be retried once; after that, retry the newest one. With a keyed journal, \
+integrity failures block retries. Before taking an external action on a retry, call \
+claim_retry(decision_id, outcome, actor) (or check_retry_execution to inspect first) and \
+pass the returned idempotency_key (decision id) to the external system. If refused with \
+journal_integrity_failed, stop before acting and inspect with audit_decision. Never retry \
+under a name you are not acting for.
 5. Replace one that cannot be retried: record_decision(outcome, supersedes=its decision_id). \
 This permanently ends retries of the old one.
 6. Stop all changes: revoke_retry(decision_id, reason). Delete one for good: \
