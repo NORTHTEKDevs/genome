@@ -91,6 +91,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - **Decisions can be replaced.** `record_decision(..., supersedes=<id>)` stops retries of the
   old decision's whole chain and links the two, in one step. Both audits and summaries show
   it. For a decision that is final, revoked, or whose retry token is lost.
+- **Retry integrity gate and atomic pre-execution claims.** `Memory(..., retry_integrity="auto" | "warn" | "require")`
+  and `GENOME_RETRY_INTEGRITY` (MCP/HTTP servers) gate retries on keyed-journal verification.
+  Under `auto` (default), configuring a keyed journal refuses retries with
+  `RetryAuthorityError(reason="journal_integrity_failed")` (and saves the refusal) when
+  verification fails or is inconclusive; `require` also refuses with `journal_key_missing` if
+  no keyed journal is configured. Added strict `check_retry_execution` (read-only) and
+  `claim_retry` (atomic verify-and-record, returning the new decision id as an idempotency key)
+  across Python (sync + async), MCP tools, HTTP (`POST /v1/decisions/{id}/retry-check` and
+  `/retry-claim`), and TypeScript (`checkRetryExecution`, `claimRetry`).
 - **`decision_audit` checks the journal**, if there is one, and its `summary` says so when the
   check fails, so a revocation deleted from the database file is noticed. The check alone is
   `Memory.verify_journal()`, `GET /v1/journal/verify` and TypeScript `verifyJournal`.

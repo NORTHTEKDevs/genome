@@ -516,3 +516,89 @@ test("searchQuarantined POSTs /v1/search/quarantined", async () => {
   assert.equal(body.user_id, "alice");
   assert.equal(body.limit, 10);
 });
+
+test("checkRetryExecution POSTs /v1/decisions/:id/retry-check", async () => {
+  const { fetch, calls } = mockFetch({
+    body: {
+      allowed: true,
+      reason: null,
+      journal_status: "verified",
+      journal_keyed: true,
+      hint: "Call claim_retry before executing.",
+    },
+  });
+  const mem = new Memory({ baseUrl: "http://x", fetch });
+  const res = await mem.checkRetryExecution("dec_hmac_1", {
+    actor: "boss",
+    retryToken: "grt_secret",
+    userId: "alice",
+  });
+
+  assert.equal(res.allowed, true);
+  assert.equal(res.journal_status, "verified");
+  assert.equal(res.journal_keyed, true);
+  const c = calls[0]!;
+  assert.equal(c.init.method, "POST");
+  assert.ok(c.url.endsWith("/v1/decisions/dec_hmac_1/retry-check"));
+  const body = JSON.parse(c.init.body as string);
+  assert.equal(body.actor, "boss");
+  assert.equal(body.retry_token, "grt_secret");
+  assert.equal(body.user_id, "alice");
+});
+
+test("claimRetry POSTs /v1/decisions/:id/retry-claim and returns Decision", async () => {
+  const { fetch, calls } = mockFetch({
+    status: 201,
+    body: {
+      id: "dec_hmac_2",
+      outcome: "issue replacement",
+      decided_at: 2,
+      decided_by: "boss",
+      retry_authority: "boss",
+      requires_retry_token: true,
+      requires_revoke_token: false,
+      entity_id: null,
+      valid_at: null,
+      known_at: 2,
+      facts: [],
+      rationale: "confirmed",
+      revises: "dec_hmac_1",
+      supersedes: null,
+      user_id: "alice",
+      agent_id: null,
+      integrity: "signed",
+    },
+  });
+  const mem = new Memory({ baseUrl: "http://x", fetch });
+  const dec = await mem.claimRetry("dec_hmac_1", {
+    outcome: "issue replacement",
+    actor: "boss",
+    retryToken: "grt_secret",
+    rationale: "confirmed",
+    userId: "alice",
+  });
+
+  assert.equal(dec.id, "dec_hmac_2");
+  assert.equal(dec.revises, "dec_hmac_1");
+  const c = calls[0]!;
+  assert.equal(c.init.method, "POST");
+  assert.ok(c.url.endsWith("/v1/decisions/dec_hmac_1/retry-claim"));
+  const body = JSON.parse(c.init.body as string);
+  assert.equal(body.outcome, "issue replacement");
+  assert.equal(body.actor, "boss");
+  assert.equal(body.retry_token, "grt_secret");
+  assert.equal(body.rationale, "confirmed");
+  assert.equal(body.user_id, "alice");
+});
+
+test("claimRetry throws GenomeError 403 on journal integrity failure", async () => {
+  const { fetch } = mockFetch({
+    status: 403,
+    body: { detail: "cannot retry decision dec_hmac_1: keyed journal verification did not succeed" },
+  });
+  const mem = new Memory({ baseUrl: "http://x", fetch });
+  await assert.rejects(
+    () => mem.claimRetry("dec_hmac_1", { outcome: "again", actor: "boss" }),
+    (err: unknown) => err instanceof GenomeError && err.status === 403,
+  );
+});

@@ -164,6 +164,25 @@ export interface RetryDecisionRequest extends Scope {
   rationale?: string;
 }
 
+export interface RetryExecutionCheckRequest extends Scope {
+  actor: string;
+  /** The secret issued with the original decision, if there was one. */
+  retryToken?: string;
+}
+
+export interface RetryExecutionCheck {
+  allowed: boolean;
+  reason: string | null;
+  journal_status: string | null;
+  journal_keyed: boolean | null;
+  hint: string | null;
+}
+
+export interface ClaimRetryRequest extends RetryExecutionCheckRequest {
+  outcome: string;
+  rationale?: string;
+}
+
 export interface RevokeRetryRequest extends Scope {
   reason: string;
   /** Recorded as given; the server does not check it. */
@@ -630,6 +649,50 @@ export class Memory {
           actor: req.actor,
           retry_token: req.retryToken,
           facts: req.facts,
+          rationale: req.rationale,
+          user_id: req.userId,
+          agent_id: req.agentId,
+        },
+      },
+    );
+  }
+
+  /**
+   * Read-only check combining retry authority and keyed-journal integrity.
+   * Always strict: requires a verified keyed journal regardless of server policy.
+   * Does not reserve the retry; call `claimRetry` immediately before an external action.
+   */
+  async checkRetryExecution(
+    decisionId: string,
+    req: RetryExecutionCheckRequest,
+  ): Promise<RetryExecutionCheck> {
+    return this.request<RetryExecutionCheck>(
+      "POST", `/v1/decisions/${encodeURIComponent(decisionId)}/retry-check`,
+      {
+        body: {
+          actor: req.actor,
+          retry_token: req.retryToken,
+          user_id: req.userId,
+          agent_id: req.agentId,
+        },
+      },
+    );
+  }
+
+  /**
+   * Atomically verify retry authority + keyed-journal integrity and record one retry.
+   * Always strict. Throws `GenomeError` with status 403 on refusal (including
+   * `journal_integrity_failed` or `journal_key_missing`). Use the returned decision's
+   * `id` as the idempotency key for any external action.
+   */
+  async claimRetry(decisionId: string, req: ClaimRetryRequest): Promise<Decision> {
+    return this.request<Decision>(
+      "POST", `/v1/decisions/${encodeURIComponent(decisionId)}/retry-claim`,
+      {
+        body: {
+          outcome: req.outcome,
+          actor: req.actor,
+          retry_token: req.retryToken,
           rationale: req.rationale,
           user_id: req.userId,
           agent_id: req.agentId,

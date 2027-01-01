@@ -98,8 +98,9 @@ class RetryAuthorityError(GenomeError):
     """Raised when a retry, a revocation or a replacement of a decision is refused.
 
     ``reason`` for a retry is ``not_granted`` (nobody may retry it), ``wrong_actor``,
-    ``missing_token``, ``wrong_token``, ``revoked``, ``subject_deleted`` or
-    ``already_retried``. For a revocation or a replacement it is
+    ``missing_token``, ``wrong_token``, ``revoked``, ``subject_deleted``,
+    ``already_retried``, ``journal_integrity_failed`` or ``journal_key_missing``.
+    For a revocation or a replacement it is
     ``missing_revoke_token`` or ``wrong_revoke_token``, and for a replacement also
     ``already_superseded``.
 

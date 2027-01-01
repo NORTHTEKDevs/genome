@@ -148,6 +148,28 @@ class RetryDecisionRequest(BaseModel):
     agent_id: str | None = Field(default=None, max_length=_MAX_ID_LEN)
 
 
+class RetryExecutionCheckRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    actor: str = Field(..., min_length=1, max_length=_MAX_ID_LEN)
+    retry_token: str | None = Field(default=None, max_length=_MAX_ID_LEN)
+    user_id: str | None = Field(default=None, max_length=_MAX_ID_LEN)
+    agent_id: str | None = Field(default=None, max_length=_MAX_ID_LEN)
+
+
+class RetryExecutionCheckOut(BaseModel):
+    allowed: bool
+    reason: str | None = None
+    journal_status: str | None = None
+    journal_keyed: bool | None = None
+    hint: str | None = None
+
+
+class ClaimRetryRequest(RetryExecutionCheckRequest):
+    outcome: str = Field(..., min_length=1, max_length=_MAX_NOTE_LEN)
+    rationale: str | None = Field(default=None, max_length=_MAX_NOTE_LEN)
+
+
 class RevokeRetryRequest(BaseModel):
     reason: str = Field(..., min_length=1, max_length=_MAX_NOTE_LEN)
     revoked_by: str | None = Field(default=None, max_length=_MAX_ID_LEN)

@@ -68,10 +68,12 @@ from genome.memory.decisions import (
     DECISION_OPERATOR,
     PROTECTED_DECISION_OPERATORS,
     RetryAuthorityError,
+    decision_to_dict,
     public_content,
 )
 from genome.memory.entities import ENTITY_OPERATOR
 from genome.memory.retry_control import retry_blocker
+from genome.memory.retry_integrity import retry_integrity_from_env
 from genome.memory.schema import SearchResult
 from genome.memory.temporal import FACT_OPERATOR
 
@@ -120,7 +122,10 @@ def memory() -> Memory:
     global _mem
     if _mem is None:
         _mem = Memory(
-            storage=_db_path(), decision_key=decision_key_from_env(), **journal_from_env()
+            storage=_db_path(),
+            decision_key=decision_key_from_env(),
+            **journal_from_env(),
+            **retry_integrity_from_env(),
         )
     return _mem
 
@@ -418,6 +423,118 @@ def retry_decision(
 
 
 @mcp.tool()
+def check_retry_execution(
+    decision_id: DecisionId,
+    actor: Annotated[str, Field(
+        description="Who wants to retry. Must be the decision's retry_authority, if it "
+        "names one. Only give a name you are acting for."
+    )],
+    retry_token: Annotated[str, Field(
+        description="The secret issued with the first decision, if there was one."
+    )] = "",
+    user_id: UserId = "default",
+) -> str:
+    """Check retry permission and keyed-journal integrity together without changing anything.
+
+    Read-only and always strict: requires a verified keyed journal even when
+    GENOME_RETRY_INTEGRITY is "warn". Returns JSON with allowed, reason,
+    journal_status, journal_keyed, and hint. Does not reserve the retry; call
+    claim_retry immediately before performing an external action.
+    """
+    decision_id = decision_id.strip()
+    actor = actor.strip()
+    if not actor:
+        return json.dumps({
+            "allowed": False,
+            "reason": "invalid_actor",
+            "hint": "Provide actor, the name of whoever is requesting the retry.",
+        })
+    try:
+        result = memory().check_retry_execution(
+            decision_id,
+            actor=actor,
+            retry_token=retry_token.strip() or None,
+            user_id=user_id,
+        )
+    except MemoryNotFoundError:
+        return no_decision(decision_id, user_id)
+    except ValueError as exc:
+        return json.dumps({"allowed": False, "error": explained(exc)}, ensure_ascii=False)
+    return json.dumps(result, ensure_ascii=False)
+
+
+@mcp.tool()
+def claim_retry(
+    decision_id: DecisionId,
+    outcome: Annotated[str, Field(
+        description='The new decision, e.g. "issue replacement shipment".'
+    )],
+    actor: Annotated[str, Field(
+        description="Who is retrying. Must be the decision's retry_authority, if it "
+        "names one. Only give a name you are acting for."
+    )],
+    retry_token: Annotated[str, Field(
+        description="The secret issued with the first decision, if there was one."
+    )] = "",
+    rationale: Annotated[str, Field(
+        description="Why the decision is being retried."
+    )] = "",
+    user_id: UserId = "default",
+) -> str:
+    """Atomically verify retry permission + keyed-journal integrity and record one retry.
+
+    Always strict: requires a verified keyed journal. Only one concurrent caller can
+    succeed. Perform an external action ONLY when this returns allowed=true, and pass
+    idempotency_key (the new decision id) to the external system. If refused, stop and
+    follow hint.
+    """
+    decision_id = decision_id.strip()
+    actor = actor.strip()
+    if not actor or not outcome.strip():
+        return json.dumps({
+            "allowed": False,
+            "error": "outcome and actor are both required.",
+            "hint": "Provide both the new outcome and the actor name you are acting for.",
+        })
+    try:
+        decision = memory().claim_retry(
+            decision_id,
+            outcome.strip(),
+            actor=actor,
+            retry_token=retry_token.strip() or None,
+            rationale=rationale.strip() or None,
+            user_id=user_id,
+        )
+    except MemoryNotFoundError:
+        return no_decision(decision_id, user_id)
+    except RetryAuthorityError as exc:
+        return json.dumps(
+            {
+                "allowed": False,
+                "reason": exc.reason,
+                "error": explained(exc),
+                "hint": exc.hint,
+            },
+            ensure_ascii=False,
+        )
+    except ValueError as exc:
+        return json.dumps({"allowed": False, "error": explained(exc)}, ensure_ascii=False)
+    return json.dumps(
+        {
+            "allowed": True,
+            "idempotency_key": decision.id,
+            "decision": decision_to_dict(decision),
+            "next_step": (
+                f"Proceed with the external action using idempotency_key {decision.id!r}. "
+                f"Inspect later with audit_decision(decision_id={decision.id!r})."
+            ),
+        },
+        ensure_ascii=False,
+        default=str,
+    )
+
+
+@mcp.tool()
 def revoke_retry(
     decision_id: DecisionId,
     reason: Annotated[str, Field(description="Why retries are being stopped.")],
@@ -676,12 +793,14 @@ def client_config() -> dict:
         server = {"command": sys.executable, "args": ["-P", "-m", "genome.mcp.server"]}
     # A client starts the server in its own working directory (often `/`), and
     # without these variables unless the config carries them.
-    paths = {
+    env = {
         name: str(Path(value).expanduser().resolve())
         for name in ("GENOME_MCP_DB", "GENOME_JOURNAL") if (value := os.environ.get(name))
     }
-    if paths:
-        server["env"] = paths
+    if policy := os.environ.get("GENOME_RETRY_INTEGRITY"):
+        env["GENOME_RETRY_INTEGRITY"] = policy
+    if env:
+        server["env"] = env
     return {"mcpServers": {"genome": server}}
 
 

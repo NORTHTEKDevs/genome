@@ -158,7 +158,9 @@ class AsyncMemory:
         extractor: FactExtractor | None = None,
         trust_policy: Any = None,
         journal: Any = None,
+        journal_key: bytes | None = None,
         decision_key: bytes | None = None,
+        retry_integrity: str = "auto",
     ) -> None:
         # Resolve extractor
         resolved_extractor: FactExtractor
@@ -182,7 +184,9 @@ class AsyncMemory:
             extractor=resolved_extractor,
             trust_policy=trust_policy,
             journal=journal,
+            journal_key=journal_key,
             decision_key=decision_key,
+            retry_integrity=retry_integrity,
         )
 
     # ---------- core ops (async) ----------
@@ -365,6 +369,8 @@ class AsyncMemory:
     retry_decision = _in_thread(Memory.retry_decision)
     revoke_retry = _in_thread(Memory.revoke_retry)
     decision_audit = _in_thread(Memory.decision_audit)
+    check_retry_execution = _in_thread(Memory.check_retry_execution)
+    claim_retry = _in_thread(Memory.claim_retry)
     verify_journal = _in_thread(Memory.verify_journal)
     admin_delete_decision = _in_thread(Memory.admin_delete_decision)
 

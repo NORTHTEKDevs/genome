@@ -88,6 +88,7 @@ class Memory:
         journal: Any = None,
         journal_key: bytes | None = None,
         decision_key: bytes | None = None,
+        retry_integrity: str = "auto",
     ) -> None:
         # Store
         if isinstance(storage, MemoryStore):
@@ -121,6 +122,9 @@ class Memory:
                 raise ValueError("decision_key must not be empty")
             decision_key = bytes(decision_key)
         self._decision_key = decision_key
+
+        from genome.memory.retry_integrity import validate_retry_integrity
+        self._retry_integrity = validate_retry_integrity(retry_integrity)
 
         # Memory firewall (opt-in). See genome.firewall: provenance tagging is
         # always available; quarantine and origin-bound authority activate when
@@ -1789,6 +1793,53 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         decision, or of the note its deletion left. See `genome.memory.decision_audit` for the fields."""
         from genome.memory.decision_audit import decision_audit as _da
         return _da(self, decision_id, user_id=user_id, agent_id=agent_id)
+
+    def check_retry_execution(
+        self,
+        decision_id: str,
+        *,
+        actor: str,
+        retry_token: str | None = None,
+        user_id: str | None = None,
+        agent_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Read-only check combining retry authority and keyed-journal integrity.
+
+        Always strict (requires a verified keyed journal regardless of
+        retry_integrity). Does not reserve or consume the retry; call claim_retry
+        immediately before an external action.
+        """
+        from genome.memory.decisions import check_retry_execution as _cre
+        return _cre(
+            self, decision_id, actor=actor, retry_token=retry_token,
+            user_id=user_id, agent_id=agent_id,
+        )
+
+    def claim_retry(
+        self,
+        decision_id: str,
+        outcome: str,
+        *,
+        actor: str,
+        retry_token: str | None = None,
+        rationale: str | None = None,
+        valid_at: float | None = None,
+        fact_ids: list[str] | None = None,
+        user_id: str | None = None,
+        agent_id: str | None = None,
+    ):
+        """Atomically verify retry authority + keyed journal and record one retry.
+
+        Always strict (requires a verified keyed journal regardless of
+        retry_integrity). Use the returned decision's id as the idempotency key
+        for any external action.
+        """
+        from genome.memory.decisions import claim_retry as _cr
+        return _cr(
+            self, decision_id, outcome, actor=actor, retry_token=retry_token,
+            rationale=rationale, valid_at=valid_at, fact_ids=fact_ids,
+            user_id=user_id, agent_id=agent_id,
+        )
 
     def verify_journal(self):
         """Check that the journal is unbroken and that the store still matches it.

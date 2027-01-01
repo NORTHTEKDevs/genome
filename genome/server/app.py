@@ -22,6 +22,8 @@ Env vars:
 - GENOME_JOURNAL             -- if set, a file recording every change to the store. Audits
                                 and GET /v1/journal/verify check the store against it
 - GENOME_JOURNAL_KEY         -- if set, makes the journal unforgeable (HMAC-SHA256). Keep it
+- GENOME_RETRY_INTEGRITY     -- "auto" (default: gate retries when keyed journal is set),
+                                "warn" (report only), or "require" (always require keyed journal)
 - GENOME_REQUIRE_SCOPE       -- set to "1" to require user_id/agent_id on every data
                                 operation and disable the global (all-tenant) reset.
                                 Enforces per-tenant isolation at the API boundary.
@@ -75,11 +77,13 @@ from genome.memory.decision_integrity import (
 )
 from genome.memory.decisions import DecisionProtectedError, RetryAuthorityError
 from genome.memory.facade import Memory
+from genome.memory.retry_integrity import retry_integrity_from_env
 from genome.observability import get_error_capture, get_metrics
 from genome.server.models import (
     _MAX_ID_LEN,
     _MAX_NOTE_LEN,
     AddRequest,
+    ClaimRetryRequest,
     ClearedResponse,
     CountResponse,
     DecisionDeletionOut,
@@ -98,6 +102,8 @@ from genome.server.models import (
     RecordOut,
     ResetResponse,
     RetryDecisionRequest,
+    RetryExecutionCheckOut,
+    RetryExecutionCheckRequest,
     RetryRevocationOut,
     RevokeRetryRequest,
     SearchHit,
@@ -217,6 +223,7 @@ def _build_memory_from_env() -> Memory:
             trust_policy=trust_policy,
             decision_key=decision_key_from_env(),
             **journal_from_env(),
+            **retry_integrity_from_env(),
         )
     return Memory(
         storage=storage,
@@ -224,6 +231,7 @@ def _build_memory_from_env() -> Memory:
         trust_policy=trust_policy,
         decision_key=decision_key_from_env(),
         **journal_from_env(),
+        **retry_integrity_from_env(),
     )
 
 
@@ -804,6 +812,41 @@ def create_app(memory: Memory | None = None):
             decision = retry_decision_with_facts(
                 _memory(), decision_id, **req.model_dump()
             )
+        return DecisionOut.from_decision(decision)
+
+    @app.post(
+        "/v1/decisions/{decision_id}/retry-check",
+        response_model=RetryExecutionCheckOut,
+        dependencies=[Depends(require_api_key)],
+    )
+    def check_retry_execution(decision_id: str, req: RetryExecutionCheckRequest):
+        """Read-only check combining retry authority and keyed-journal integrity.
+
+        Always strict: requires a verified keyed journal regardless of
+        GENOME_RETRY_INTEGRITY. Uses POST so retry_token stays out of URLs/logs.
+        Does not reserve the retry; call /retry-claim before an external action.
+        """
+        _require_scope(req.user_id, req.agent_id)
+        with _decision_errors():
+            result = _memory().check_retry_execution(decision_id, **req.model_dump())
+        return RetryExecutionCheckOut.model_validate(result)
+
+    @app.post(
+        "/v1/decisions/{decision_id}/retry-claim",
+        response_model=DecisionOut,
+        status_code=201,
+        dependencies=[Depends(require_api_key)],
+    )
+    def claim_retry(decision_id: str, req: ClaimRetryRequest):
+        """Atomically verify retry authority + keyed-journal integrity and record one retry.
+
+        Always strict: 403 unless the caller holds retry authority (and token) AND the
+        keyed journal verifies. Only one concurrent caller can claim a decision's retry.
+        Use the returned decision id as the idempotency key for any external action.
+        """
+        _require_scope(req.user_id, req.agent_id)
+        with _decision_errors():
+            decision = _memory().claim_retry(decision_id, **req.model_dump())
         return DecisionOut.from_decision(decision)
 
     @app.post(

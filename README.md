@@ -502,6 +502,33 @@ Set `GENOME_DECISION_KEY` to sign decisions. Set `GENOME_JOURNAL` to a file path
 changes and warns if anything was altered or deleted behind GENOME's back. Start the journal
 with a new database; one added later cannot vouch for what was already there.
 
+### Retry integrity gate and pre-execution claims
+
+When a keyed journal is configured (`Memory(journal=..., journal_key=...)`, or `GENOME_JOURNAL`
+and `GENOME_JOURNAL_KEY` on the MCP/HTTP servers), retries are gated by default
+(`retry_integrity="auto"`): if journal verification fails or is inconclusive, `retry_decision`
+and `record_decision(revises=...)` refuse with `RetryAuthorityError(reason="journal_integrity_failed")`
+and save the refusal for `decision_audit`. Set `retry_integrity="require"` (or
+`GENOME_RETRY_INTEGRITY=require`) to refuse retries even if the journal or key is omitted,
+or `"warn"` to keep warning-only behavior. Only the operator can set this policy.
+
+Before taking an external action on a retry, use `check_retry_execution` (read-only) and
+`claim_retry` (atomic verify-and-record, always strict, available in Python, MCP, HTTP
+`POST /v1/decisions/{id}/retry-check` and `/retry-claim`, and the TypeScript SDK). `claim_retry`
+verifies retry authority and the keyed journal inside the same write transaction that records
+the retry, so only one concurrent caller succeeds. Honest limits:
+
+- The external side effect still runs after the claim commits; pass the returned decision `id`
+  as an idempotency key to the external system.
+- Rolling back both the database file and the tail of the journal together cannot be detected
+  without an external checkpoint.
+- The journal check covers the whole store, so a mismatch in any tenant blocks retries for all
+  tenants until repaired.
+- `retry_integrity="auto"` cannot tell that a store previously had a journal if reopened without
+  `journal=...`; use `"require"` when the gate is mandatory.
+- SQLite's `exclusive()` blocks all other database writers; Postgres's advisory lock excludes
+  other `exclusive()` blocks, not plain writes.
+
 ## Run it as an HTTP API
 
 Prefer HTTP? GENOME ships a FastAPI server that mirrors the library 1:1 (`add` / `search` /

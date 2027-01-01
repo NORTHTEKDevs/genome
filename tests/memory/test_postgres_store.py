@@ -264,3 +264,41 @@ def test_integration_exclusive_waits_for_the_other_connection(clean_pg):
     finally:
         first.close()
         second.close()
+
+
+@pytest.mark.skipif(not POSTGRES_DSN, reason="POSTGRES_DSN not set")
+def test_integration_concurrent_claim_retry_with_keyed_journal(clean_pg, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from genome.memory.decisions import RetryAuthorityError
+    from genome.memory.facade import Memory
+    from tests.memory._fake_embed import FakeEmbeddingProvider
+
+    journal = tmp_path / "pg.journal"
+
+    def connect():
+        return Memory(
+            storage=PostgresMemoryStore(dsn=POSTGRES_DSN, embedding_dim=8),
+            embedding_provider=FakeEmbeddingProvider(dim=8),
+            journal=journal,
+            journal_key=b"pg-secret",
+        )
+
+    with connect() as setup:
+        decision = setup.record_decision("approve", retry_authority="boss", user_id="alice")
+
+    def attempt(i: int) -> bool:
+        with connect() as mem:
+            try:
+                mem.claim_retry(decision.id, f"pg-{i}", actor="boss", user_id="alice")
+                return True
+            except RetryAuthorityError:
+                return False
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        wins = sum(pool.map(attempt, range(4)))
+    assert wins == 1
+    with connect() as verify:
+        assert verify.verify_journal().status == "verified"
+        retries = [d for d in verify.list_decisions(user_id="alice") if d.revises == decision.id]
+        assert len(retries) == 1
