@@ -56,7 +56,7 @@ dev = [
     "matplotlib>=3.8,<4.0",
     "tiktoken>=0.7",
     "mcp>=1.21.1,<3",
-    "cryptography<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "cryptography<52; sys_platform == 'darwin' and platform_machine == 'x86_64'",
 ]
 langchain = ["langchain-core>=0.3"]
 llamaindex = ["llama-index-core>=0.10"]
@@ -67,12 +67,12 @@ mcp = [
     # mcp needs cryptography (via pyjwt[crypto]). 48.0.1 is the last release with
     # an Intel Mac wheel; from 49.0.0 there are arm64 wheels only, and building
     # from source needs Rust and OpenSSL.
-    "cryptography<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "cryptography<52; sys_platform == 'darwin' and platform_machine == 'x86_64'",
 ]
 viz = ["matplotlib>=3.8,<4.0"]  # benchmark charts only; not needed to use the library
 all = [
     "mcp>=1.21.1,<3",
-    "cryptography<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "cryptography<52; sys_platform == 'darwin' and platform_machine == 'x86_64'",
     "langchain-core>=0.3",
     "llama-index-core>=0.10",
     "psycopg[binary]>=3.1",
