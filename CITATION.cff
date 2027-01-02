@@ -9,8 +9,8 @@ authors:
     email: info@northtek.io
 repository-code: "https://github.com/NORTHTEKDevs/genome"
 license: Apache-2.0
-version: 1.4.0
-date-released: 2027-01-01
+version: 1.5.0
+date-released: 2027-01-02
 preferred-citation:
   type: article
   title: "Do Agents Need an LLM to Remember? An Evaluation of LLM-Free Memory Ingestion"
