@@ -36,6 +36,7 @@ EXPECTED = {
         "decision_id", "outcome", "actor", "facts", "rationale", "retry_token", "user_id",
     },
     "check_retry_execution": {"decision_id", "actor", "retry_token", "user_id"},
+    "validate_claim": {"decision_id", "actor", "retry_token", "user_id"},
     "claim_retry": {"decision_id", "outcome", "actor", "retry_token", "rationale", "user_id"},
     "revoke_retry": {"decision_id", "reason", "revoked_by", "revoke_token", "user_id"},
     "admin_delete_decision": {"decision_id", "reason", "deleted_by", "user_id"},

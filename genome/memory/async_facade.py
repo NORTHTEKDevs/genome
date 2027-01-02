@@ -159,6 +159,7 @@ class AsyncMemory:
         trust_policy: Any = None,
         journal: Any = None,
         journal_key: bytes | None = None,
+        journal_checkpoint: Any = None,
         decision_key: bytes | None = None,
         retry_integrity: str = "auto",
     ) -> None:
@@ -185,6 +186,7 @@ class AsyncMemory:
             trust_policy=trust_policy,
             journal=journal,
             journal_key=journal_key,
+            journal_checkpoint=journal_checkpoint,
             decision_key=decision_key,
             retry_integrity=retry_integrity,
         )
@@ -370,7 +372,9 @@ class AsyncMemory:
     revoke_retry = _in_thread(Memory.revoke_retry)
     decision_audit = _in_thread(Memory.decision_audit)
     check_retry_execution = _in_thread(Memory.check_retry_execution)
+    validate_claim = _in_thread(Memory.validate_claim)
     claim_retry = _in_thread(Memory.claim_retry)
+    publish_journal_checkpoint = _in_thread(Memory.publish_journal_checkpoint)
     verify_journal = _in_thread(Memory.verify_journal)
     admin_delete_decision = _in_thread(Memory.admin_delete_decision)
 

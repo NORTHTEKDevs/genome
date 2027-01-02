@@ -148,8 +148,10 @@ Relation constants: `SUPERSEDES`, `CONTRADICTS`, `DERIVED_FROM`, `RELATES_TO`, `
 | `explain_decision(decision_id, *, revised=False, ...)` | Original evidence, or (`revised=True`) what is now known about the decision's own point in time. The record is unchanged either way. |
 | `retry_decision(decision_id, outcome, *, actor, retry_token, fact_ids, ...)` | New decision linked to the original. Only `retry_authority` may retry, with the [retry token](#retry-tokens) if there is one; anyone else gets `RetryAuthorityError`. A decision can be [retried once](#one-retry-per-decision). The recommended way to revise a decision. |
 | `may_retry_decision(decision_id, *, actor, retry_token, user_id, agent_id) -> bool` | Whether `actor` may retry, with that token if one is needed. False outside the given scope, once it has been retried, once its subject is deleted, or when `retry_integrity` blocks it. |
-| `check_retry_execution(decision_id, *, actor, retry_token, user_id, agent_id) -> dict` | Read-only snapshot combining retry authority and keyed-journal verification. Always strict (requires a verified keyed journal). Does not reserve the retry. |
-| `claim_retry(decision_id, outcome, *, actor, retry_token, rationale, valid_at, fact_ids, ...)` | Atomically verify retry authority + keyed journal and record one retry. Always strict. Use the returned decision's `id` as an idempotency key for external actions. |
+| `check_retry_execution(decision_id, *, actor, retry_token, user_id, agent_id) -> dict` | Read-only snapshot combining retry authority, keyed-journal, and external checkpoint verification. Always strict. Does not reserve the retry. |
+| `claim_retry(decision_id, outcome, *, actor, retry_token, rationale, valid_at, fact_ids, ...)` | Atomically verify retry authority + keyed journal (and checkpoint) and record one retry. Always strict. Treat as provisional until `validate_claim` passes right before acting; pass `id` as an idempotency key to prevent duplicate execution (it does not detect revocation between claim and execution). |
+| `validate_claim(decision_id, *, actor, retry_token, user_id, agent_id) -> dict` | Read-only execution-time check for an existing claimed retry. Confirms in one locked read that the claim exists, is still current, is not revoked, and passes keyed-journal and external checkpoint verification. Identity/token checked first. |
+| `publish_journal_checkpoint() -> JournalCheckpoint \| None` | Publish the current journal head to the configured external checkpoint store (useful when enabling checkpoints on an existing store). |
 | `revoke_retry(decision_id, *, reason, revoked_by, revoke_token, user_id, agent_id)` | Permanently stop retries of a decision and of every retry of it. Returns a `RetryRevocation`. [Details](#revoking-retries). |
 | `decision_audit(decision_id, ...) -> dict` | JSON-serializable report: a `summary` in plain sentences (for reading, not parsing), evidence, changes since, each agent's account, revision chain, [revoked and refused retries](#refused-retries), `splits`, `supersedes` and `superseded_by`, signature status, and the [journal check](#checking-the-journal). Also takes the id of a deleted decision, or of its deletion note, and then `deletion` says who deleted it and why. |
 | `admin_delete_decision(decision_id, *, reason, deleted_by, ...)` | **Permanently** delete one decision with its evidence, and leave a signed note of who and why. Other decisions in the chain keep their own copies. |
@@ -372,15 +374,27 @@ records of that decision's own chain in `affected`. If it fails, `summary` says 
   refuse with `reason="journal_key_missing"` if no keyed journal is configured (use `require` when
   mandatory, because `auto` cannot detect a store reopened without `journal=...`). Under `warn`,
   retries behave as warning-only. `check_retry_execution` and `claim_retry` are always strict.
-- **External actions and locking.** `claim_retry` checks authority + keyed journal and writes the
-  retry inside `chain_lock`, so only one concurrent caller succeeds. External side effects still run
-  after the commit: pass the returned decision `id` as an idempotency key. On SQLite, `exclusive()`
-  blocks all other writers; on Postgres, the advisory transaction lock excludes other `exclusive()`
-  blocks, not plain writes. Because `verify_journal()` checks the entire store, any mismatch blocks
-  retries across all tenants until repaired.
+- **External actions, `validate_claim`, and locking.** `claim_retry` checks authority + keyed
+  journal (and any configured external checkpoint) and writes the retry inside `chain_lock`, so
+  only one concurrent caller succeeds. Treat the claim as provisional and call `validate_claim`
+  immediately before acting. Passing the claimed decision `id` as an idempotency key prevents
+  duplicate execution at the external system, **not** a revocation between claim and execution; a
+  revocation can still land between `validate_claim` returning and the external call executing. On
+  SQLite, `exclusive()` blocks all other writers; on Postgres, the advisory transaction lock
+  excludes other `exclusive()` blocks, not plain writes. Because `verify_journal()` checks the
+  entire store, any mismatch blocks retries across all tenants until repaired.
+- **External checkpoint hook (`journal_checkpoint` / `GENOME_JOURNAL_CHECKPOINT`).** Pass a
+  `FileCheckpointStore` path (must live outside the store/journal trust boundary),
+  `CallbackCheckpointStore(publish=..., load=...)`, or custom `JournalCheckpointStore`. Each
+  journal append fsyncs locally and publishes `(seq, line_hash)` externally before the inner DB
+  write commits; strict checks verify that the saved entry is still in journal history and fail
+  closed with `checkpoint_missing`, `checkpoint_mismatch`, or `checkpoint_unreachable`. A crash
+  or outage between local journal fsync and DB commit leaves the journal one line ahead and fails
+  closed until repaired. When no checkpoint is configured, default behavior is unchanged
+  (`checkpoint_status="not_configured"`).
 - Without a key, someone who can write to the journal can recompute it.
-- Cutting lines off the end of the journal and removing the same records from the database
-  is not detected. Keep a copy of the journal elsewhere if that matters.
+- Without an external checkpoint, cutting lines off the end of the journal and removing the same
+  records from the database together is not detected.
 - Start the journal with a new store. One added to an existing store reports `failed`,
   because it never saw the earlier records.
 - It reads the whole journal each time, so an audit gets slower as the journal grows.
@@ -553,12 +567,16 @@ REST endpoints:
 - `POST /v1/decisions/{id}/retry` -- decide again: `outcome` and `actor` (required),
   `retry_token`, `facts`, `rationale`. `403` without the authority or token, once
   revoked, already retried, when the subject was deleted, or when `retry_integrity` blocks it
-- `POST /v1/decisions/{id}/retry-check` -- read-only strict check combining retry authority and
-  keyed-journal integrity (`actor`, optional `retry_token`). Always requires a verified keyed
-  journal; uses POST so tokens stay out of URLs
+- `POST /v1/decisions/{id}/retry-check` -- read-only strict check combining retry authority,
+  keyed-journal, and external checkpoint integrity (`actor`, optional `retry_token`). Always
+  strict; uses POST so tokens stay out of URLs
 - `POST /v1/decisions/{id}/retry-claim` -- atomic strict verify-and-record (`outcome`, `actor`,
-  optional `retry_token`, `rationale`). `201` with the new decision (use its `id` as the
-  idempotency key for external actions), `403` on refusal
+  optional `retry_token`, `rationale`). `201` with the new decision (treat as provisional until
+  `/validate-claim` passes; pass `id` as an idempotency key to prevent duplicate execution, not
+  revocation between claim and execution), `403` on refusal
+- `POST /v1/decisions/{id}/validate-claim` -- read-only execution-time check for an existing
+  claimed retry (`actor`, optional `retry_token`). Confirms the claim exists, is still current,
+  is not revoked, and passes keyed-journal and checkpoint verification
 - `POST /v1/decisions/{id}/revoke` -- [stop all further retries](#revoking-retries):
   `reason` (required), `revoked_by`, `revoke_token`
 - `POST /v1/decisions/{id}/delete` -- **permanently delete** a decision with its evidence:

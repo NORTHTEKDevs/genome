@@ -208,6 +208,8 @@ def _journal_lines(report: Mapping[str, Any]) -> list[str]:
     if journal["status"] == "not_configured":
         return []
     if journal["status"] == "verified":
+        if journal.get("checkpoint_status") == "verified":
+            return ["Journal: verified; the database matches it; external checkpoint verified."]
         return ["Journal: verified; the database matches it."]
     if journal["status"] == "inconclusive":
         return [f"Journal: could not be checked ({one_line(journal['detail'])})."]

@@ -162,6 +162,18 @@ class RetryExecutionCheckOut(BaseModel):
     reason: str | None = None
     journal_status: str | None = None
     journal_keyed: bool | None = None
+    checkpoint_status: str | None = None
+    hint: str | None = None
+
+
+class ValidateClaimOut(BaseModel):
+    valid: bool
+    reason: str | None = None
+    decision_id: str
+    revises: str | None = None
+    journal_status: str | None = None
+    journal_keyed: bool | None = None
+    checkpoint_status: str | None = None
     hint: str | None = None
 
 
@@ -216,6 +228,7 @@ class JournalCheckOut(BaseModel):
     missing: int
     changed: int
     unexpected: int
+    checkpoint_status: str = "not_configured"
 
 
 class EvidenceOut(BaseModel):

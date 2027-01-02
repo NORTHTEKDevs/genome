@@ -175,6 +175,20 @@ export interface RetryExecutionCheck {
   reason: string | null;
   journal_status: string | null;
   journal_keyed: boolean | null;
+  checkpoint_status: string | null;
+  hint: string | null;
+}
+
+export type ValidateClaimRequest = RetryExecutionCheckRequest;
+
+export interface ValidateClaimResult {
+  valid: boolean;
+  reason: string | null;
+  decision_id: string;
+  revises: string | null;
+  journal_status: string | null;
+  journal_keyed: boolean | null;
+  checkpoint_status: string | null;
   hint: string | null;
 }
 
@@ -214,6 +228,7 @@ export interface JournalCheck {
   missing: number;
   changed: number;
   unexpected: number;
+  checkpoint_status?: string;
 }
 
 /** The withdrawal of retry permission for a decision and every retry of it. */
@@ -658,9 +673,10 @@ export class Memory {
   }
 
   /**
-   * Read-only check combining retry authority and keyed-journal integrity.
-   * Always strict: requires a verified keyed journal regardless of server policy.
-   * Does not reserve the retry; call `claimRetry` immediately before an external action.
+   * Read-only check combining retry authority, keyed-journal, and checkpoint integrity.
+   * Always strict: requires a verified keyed journal (and any configured external
+   * checkpoint) regardless of server policy. Does not reserve the retry; call
+   * `claimRetry` to record the retry, then `validateClaim` right before acting.
    */
   async checkRetryExecution(
     decisionId: string,
@@ -680,10 +696,37 @@ export class Memory {
   }
 
   /**
-   * Atomically verify retry authority + keyed-journal integrity and record one retry.
+   * Read-only execution-time check for an already-claimed retry.
+   * Confirms in one locked read that the claimed decision exists, is still current,
+   * has not been revoked, and passes keyed-journal and external checkpoint
+   * verification. Call right before acting and stop unless `valid` is true.
+   * A revocation can still land between this check and the external action.
+   */
+  async validateClaim(
+    decisionId: string,
+    req: ValidateClaimRequest,
+  ): Promise<ValidateClaimResult> {
+    return this.request<ValidateClaimResult>(
+      "POST", `/v1/decisions/${encodeURIComponent(decisionId)}/validate-claim`,
+      {
+        body: {
+          actor: req.actor,
+          retry_token: req.retryToken,
+          user_id: req.userId,
+          agent_id: req.agentId,
+        },
+      },
+    );
+  }
+
+  /**
+   * Atomically verify retry authority + keyed-journal (and checkpoint) and record one retry.
    * Always strict. Throws `GenomeError` with status 403 on refusal (including
-   * `journal_integrity_failed` or `journal_key_missing`). Use the returned decision's
-   * `id` as the idempotency key for any external action.
+   * `journal_integrity_failed`, `journal_key_missing`, or `checkpoint_*`).
+   * Treat the claim as provisional until `validateClaim` returns `valid: true`
+   * right before acting. Pass the returned decision's `id` as an idempotency key
+   * to prevent duplicate execution (it does not detect a revocation between claim
+   * and execution).
    */
   async claimRetry(decisionId: string, req: ClaimRetryRequest): Promise<Decision> {
     return this.request<Decision>(

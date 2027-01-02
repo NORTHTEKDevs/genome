@@ -524,6 +524,7 @@ test("checkRetryExecution POSTs /v1/decisions/:id/retry-check", async () => {
       reason: null,
       journal_status: "verified",
       journal_keyed: true,
+      checkpoint_status: "verified",
       hint: "Call claim_retry before executing.",
     },
   });
@@ -537,6 +538,7 @@ test("checkRetryExecution POSTs /v1/decisions/:id/retry-check", async () => {
   assert.equal(res.allowed, true);
   assert.equal(res.journal_status, "verified");
   assert.equal(res.journal_keyed, true);
+  assert.equal(res.checkpoint_status, "verified");
   const c = calls[0]!;
   assert.equal(c.init.method, "POST");
   assert.ok(c.url.endsWith("/v1/decisions/dec_hmac_1/retry-check"));
@@ -601,4 +603,57 @@ test("claimRetry throws GenomeError 403 on journal integrity failure", async () 
     () => mem.claimRetry("dec_hmac_1", { outcome: "again", actor: "boss" }),
     (err: unknown) => err instanceof GenomeError && err.status === 403,
   );
+});
+
+test("validateClaim POSTs /v1/decisions/:id/validate-claim", async () => {
+  const { fetch, calls } = mockFetch({
+    body: {
+      valid: true,
+      reason: null,
+      decision_id: "dec_hmac_2",
+      revises: "dec_hmac_1",
+      journal_status: "verified",
+      journal_keyed: true,
+      checkpoint_status: "verified",
+      hint: "Claim is valid at this point in time.",
+    },
+  });
+  const mem = new Memory({ baseUrl: "http://x", fetch });
+  const res = await mem.validateClaim("dec_hmac_2", {
+    actor: "boss",
+    retryToken: "grt_secret",
+    userId: "alice",
+  });
+
+  assert.equal(res.valid, true);
+  assert.equal(res.decision_id, "dec_hmac_2");
+  assert.equal(res.revises, "dec_hmac_1");
+  assert.equal(res.checkpoint_status, "verified");
+  const c = calls[0]!;
+  assert.equal(c.init.method, "POST");
+  assert.ok(c.url.endsWith("/v1/decisions/dec_hmac_2/validate-claim"));
+  const body = JSON.parse(c.init.body as string);
+  assert.equal(body.actor, "boss");
+  assert.equal(body.retry_token, "grt_secret");
+  assert.equal(body.user_id, "alice");
+});
+
+test("validateClaim surfaces revoked / checkpoint failure reasons", async () => {
+  const { fetch } = mockFetch({
+    body: {
+      valid: false,
+      reason: "checkpoint_mismatch",
+      decision_id: "dec_hmac_2",
+      revises: "dec_hmac_1",
+      journal_status: "failed",
+      journal_keyed: true,
+      checkpoint_status: "mismatch",
+      hint: "Stop before taking any external action.",
+    },
+  });
+  const mem = new Memory({ baseUrl: "http://x", fetch });
+  const res = await mem.validateClaim("dec_hmac_2", { actor: "boss", userId: "alice" });
+  assert.equal(res.valid, false);
+  assert.equal(res.reason, "checkpoint_mismatch");
+  assert.equal(res.checkpoint_status, "mismatch");
 });

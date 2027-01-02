@@ -43,7 +43,9 @@ is final.
 decision can be retried once; after that, retry the newest one. With a keyed journal, \
 integrity failures block retries. Before taking an external action on a retry, call \
 claim_retry(decision_id, outcome, actor) (or check_retry_execution to inspect first) and \
-pass the returned idempotency_key (decision id) to the external system. If refused with \
+call validate_claim on the returned id right before acting (stop unless valid=true), and \
+pass idempotency_key to prevent duplicate execution (it does not detect revocation \
+between claim and execution). If refused with \
 journal_integrity_failed, stop before acting and inspect with audit_decision. Never retry \
 under a name you are not acting for.
 5. Replace one that cannot be retried: record_decision(outcome, supersedes=its decision_id). \

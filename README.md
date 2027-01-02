@@ -512,16 +512,36 @@ and save the refusal for `decision_audit`. Set `retry_integrity="require"` (or
 `GENOME_RETRY_INTEGRITY=require`) to refuse retries even if the journal or key is omitted,
 or `"warn"` to keep warning-only behavior. Only the operator can set this policy.
 
-Before taking an external action on a retry, use `check_retry_execution` (read-only) and
-`claim_retry` (atomic verify-and-record, always strict, available in Python, MCP, HTTP
-`POST /v1/decisions/{id}/retry-check` and `/retry-claim`, and the TypeScript SDK). `claim_retry`
-verifies retry authority and the keyed journal inside the same write transaction that records
-the retry, so only one concurrent caller succeeds. Honest limits:
+Before taking an external action on a retry, use `check_retry_execution` (read-only),
+`claim_retry` (atomic verify-and-record, always strict), and `validate_claim` (read-only
+execution-time check for an already-claimed retry). All three are available in Python
+(sync/async), MCP, HTTP (`POST /v1/decisions/{id}/retry-check`, `/retry-claim`, and
+`/validate-claim`), and the TypeScript SDK. `claim_retry` verifies retry authority, the
+keyed journal, and any configured external checkpoint inside the same write transaction
+that records the retry, so only one concurrent caller succeeds.
 
-- The external side effect still runs after the claim commits; pass the returned decision `id`
-  as an idempotency key to the external system.
-- Rolling back both the database file and the tail of the journal together cannot be detected
-  without an external checkpoint.
+To detect rolling back both the database file and the journal tail together, configure an
+optional external checkpoint store via `Memory(..., journal_checkpoint=...)` (a
+`FileCheckpointStore` path outside the store's trust boundary, `CallbackCheckpointStore`,
+or a custom `JournalCheckpointStore`) or `GENOME_JOURNAL_CHECKPOINT` on the MCP/HTTP
+servers. Every journal append publishes `(seq, line_hash)` externally before the inner DB
+write commits, and strict checks verify that the saved entry is still present in journal
+history (failing closed with `checkpoint_missing`, `checkpoint_mismatch`, or
+`checkpoint_unreachable`). See `examples/retry_integrity_cases.py` for a runnable demo.
+
+Honest limits:
+
+- Treat a claimed retry as provisional until `validate_claim` succeeds right before acting.
+  Pass the claimed decision `id` as an idempotency key to prevent duplicate execution — an
+  idempotency key does **not** detect a revocation between claim and execution, and a
+  revocation can still land in the window between `validate_claim` returning and the
+  external system executing the call.
+- Without an external checkpoint configured, rolling back both the database file and the tail
+  of the journal together cannot be detected. When using `FileCheckpointStore`, the file must
+  live outside the database/journal trust boundary.
+- If a process crashes or the external checkpoint store is unreachable after local journal
+  fsync and before the DB write commits, the local journal is one line ahead of the DB and
+  strict checks fail closed until repaired.
 - The journal check covers the whole store, so a mismatch in any tenant blocks retries for all
   tenants until repaired.
 - `retry_integrity="auto"` cannot tell that a store previously had a journal if reopened without

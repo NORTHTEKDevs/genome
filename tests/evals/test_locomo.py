@@ -416,8 +416,10 @@ def test_every_memory_flag_exposed_on_locomo_config():
     from genome.memory.facade import Memory
 
     EXEMPT = {
-        # Retry integrity policy does not affect benchmark memory retrieval.
+        # Retry integrity policy and external journal checkpoints do not affect
+        # benchmark memory retrieval.
         "retry_integrity",
+        "journal_checkpoint",
         # Bench-irrelevant: storage path is set per-run by the factory itself.
         "storage",
         # Bench-irrelevant: extractor is fully replaced by the eval's LLM

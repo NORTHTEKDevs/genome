@@ -852,6 +852,28 @@ def _revise_decision(
         )
 
 
+def _identity_and_token_error(
+    memory: Any, rec: MemoryRecord, actor: str, retry_token: str | None
+) -> tuple[str, str] | None:
+    """Check caller identity and retry token before revealing journal or chain state."""
+    authority = rec.metadata.get("retry_authority")
+    expected = rec.metadata.get(RETRY_TOKEN_HASH_FIELD)
+    granted = expected is not None if authority is None else authority == actor
+    if not granted or (
+        expected is not None
+        and (
+            not retry_token
+            or not token_matches(retry_token, RETRY_TOKEN_HASH_FIELD, expected)
+        )
+    ):
+        try:
+            check_retry(memory, rec, actor, retry_token)
+        except RetryAuthorityError as exc:
+            return exc.reason, exc.hint
+        return "not_granted", ""
+    return None
+
+
 def check_retry_execution(
     memory: Any,
     decision_id: str,
@@ -861,12 +883,14 @@ def check_retry_execution(
     user_id: str | None = None,
     agent_id: str | None = None,
 ) -> dict[str, Any]:
-    """Read-only check combining retry authority and keyed-journal integrity.
+    """Read-only check combining retry authority, keyed-journal, and checkpoint integrity.
 
     Always strict: requires a configured keyed journal whose status is ``verified``
-    regardless of ``retry_integrity``. Identity and retry token are checked first so
-    unauthorized callers do not learn journal status. Does not save a refusal or
-    reserve the retry; use :func:`claim_retry` immediately before an external action.
+    (and any configured external checkpoint to verify) regardless of
+    ``retry_integrity``. Identity and retry token are checked first so unauthorized
+    callers do not learn journal or checkpoint status. Does not save a refusal or
+    reserve the retry; use :func:`claim_retry` to reserve it, then
+    :func:`validate_claim` immediately before an external action.
     """
     with chain_lock(memory):
         rec = load_decision_record(memory, decision_id, user_id=user_id, agent_id=agent_id)
@@ -880,38 +904,21 @@ def check_retry_execution(
                 "reason": "decision_integrity_failed",
                 "journal_status": None,
                 "journal_keyed": None,
+                "checkpoint_status": None,
                 "hint": exc.hint or (
                     "Stop before taking any external action and inspect with decision_audit."
                 ),
             }
-        # Verify caller identity and token first so unauthorized callers learn nothing
-        # about journal state.
-        authority = rec.metadata.get("retry_authority")
-        expected = rec.metadata.get(RETRY_TOKEN_HASH_FIELD)
-        granted = expected is not None if authority is None else authority == actor
-        if not granted or (
-            expected is not None
-            and (
-                not retry_token
-                or not token_matches(retry_token, RETRY_TOKEN_HASH_FIELD, expected)
-            )
-        ):
-            try:
-                check_retry(memory, rec, actor, retry_token)
-            except RetryAuthorityError as exc:
-                return {
-                    "allowed": False,
-                    "reason": exc.reason,
-                    "journal_status": None,
-                    "journal_keyed": None,
-                    "hint": exc.hint,
-                }
+        auth_err = _identity_and_token_error(memory, rec, actor, retry_token)
+        if auth_err is not None:
+            reason, hint = auth_err
             return {
                 "allowed": False,
-                "reason": "not_granted",
+                "reason": reason,
                 "journal_status": None,
                 "journal_keyed": None,
-                "hint": "",
+                "checkpoint_status": None,
+                "hint": hint,
             }
         journal = check_keyed_journal(memory)
         try:
@@ -922,6 +929,7 @@ def check_retry_execution(
                 "reason": journal["reason"] or exc.reason,
                 "journal_status": journal["journal_status"],
                 "journal_keyed": journal["journal_keyed"],
+                "checkpoint_status": journal["checkpoint_status"],
                 "hint": journal["hint"] or exc.hint,
             }
         except DecisionIntegrityError as exc:
@@ -930,6 +938,7 @@ def check_retry_execution(
                 "reason": journal["reason"] or "decision_integrity_failed",
                 "journal_status": journal["journal_status"],
                 "journal_keyed": journal["journal_keyed"],
+                "checkpoint_status": journal["checkpoint_status"],
                 "hint": journal["hint"] or exc.hint,
             }
         if not journal["ok"]:
@@ -938,6 +947,7 @@ def check_retry_execution(
                 "reason": journal["reason"],
                 "journal_status": journal["journal_status"],
                 "journal_keyed": journal["journal_keyed"],
+                "checkpoint_status": journal["checkpoint_status"],
                 "hint": journal["hint"],
             }
         return {
@@ -945,9 +955,136 @@ def check_retry_execution(
             "reason": None,
             "journal_status": journal["journal_status"],
             "journal_keyed": journal["journal_keyed"],
+            "checkpoint_status": journal["checkpoint_status"],
             "hint": (
-                "This is a point-in-time check. Call claim_retry before executing an "
-                "external action and pass its decision id as the idempotency key."
+                "This is a point-in-time check. Call claim_retry to record the retry, "
+                "call validate_claim on the returned id right before acting, and pass "
+                "that id as the idempotency key (which prevents duplicate execution, "
+                "not a revocation between claim and execution)."
+            ),
+        }
+
+
+def validate_claim(
+    memory: Any,
+    decision_id: str,
+    *,
+    actor: str,
+    retry_token: str | None = None,
+    user_id: str | None = None,
+    agent_id: str | None = None,
+) -> dict[str, Any]:
+    """Read-only execution-time check for an already-claimed retry.
+
+    Confirms in one locked read that ``decision_id`` exists, is a claimed retry
+    (not an initial decision), is still the latest decision in its chain (not
+    superseded by a newer retry or replacement), has not been revoked, has a live
+    subject, and passes keyed-journal and configured external-checkpoint
+    verification. Identity and retry token are checked first so unauthorized callers
+    learn nothing about journal, checkpoint, or revocation state.
+
+    Treat a claimed retry as provisional until this returns ``valid=True``.
+    Honest limit: a revocation can still land in the window between this read-only
+    check returning and the external system executing the action; passing the
+    claimed decision id as an idempotency key prevents duplicate execution, not a
+    post-revocation first execution.
+    """
+    with chain_lock(memory):
+        rec = load_decision_record(memory, decision_id, user_id=user_id, agent_id=agent_id)
+        if rec is None:
+            raise MemoryNotFoundError(decision_id)
+        revises = rec.metadata.get("revises")
+        try:
+            _verified_decision(memory, rec)
+        except DecisionIntegrityError as exc:
+            return {
+                "valid": False,
+                "reason": "decision_integrity_failed",
+                "decision_id": rec.id,
+                "revises": revises if isinstance(revises, str) else None,
+                "journal_status": None,
+                "journal_keyed": None,
+                "checkpoint_status": None,
+                "hint": exc.hint or (
+                    "Stop before taking any external action and inspect with decision_audit."
+                ),
+            }
+        auth_err = _identity_and_token_error(memory, rec, actor, retry_token)
+        if auth_err is not None:
+            reason, hint = auth_err
+            return {
+                "valid": False,
+                "reason": reason,
+                "decision_id": rec.id,
+                "revises": revises if isinstance(revises, str) else None,
+                "journal_status": None,
+                "journal_keyed": None,
+                "checkpoint_status": None,
+                "hint": hint,
+            }
+        if not isinstance(revises, str) or not revises:
+            return {
+                "valid": False,
+                "reason": "not_a_claim",
+                "decision_id": rec.id,
+                "revises": None,
+                "journal_status": None,
+                "journal_keyed": None,
+                "checkpoint_status": None,
+                "hint": (
+                    f"Decision {rec.id} is an initial decision, not a claimed retry. "
+                    "Call claim_retry first, then validate_claim on the returned id."
+                ),
+            }
+        journal = check_keyed_journal(memory)
+        try:
+            check_retry(memory, rec, actor, retry_token)
+        except RetryAuthorityError as exc:
+            return {
+                "valid": False,
+                "reason": journal["reason"] or exc.reason,
+                "decision_id": rec.id,
+                "revises": revises,
+                "journal_status": journal["journal_status"],
+                "journal_keyed": journal["journal_keyed"],
+                "checkpoint_status": journal["checkpoint_status"],
+                "hint": journal["hint"] or exc.hint,
+            }
+        except DecisionIntegrityError as exc:
+            return {
+                "valid": False,
+                "reason": journal["reason"] or "decision_integrity_failed",
+                "decision_id": rec.id,
+                "revises": revises,
+                "journal_status": journal["journal_status"],
+                "journal_keyed": journal["journal_keyed"],
+                "checkpoint_status": journal["checkpoint_status"],
+                "hint": journal["hint"] or exc.hint,
+            }
+        if not journal["ok"]:
+            return {
+                "valid": False,
+                "reason": journal["reason"],
+                "decision_id": rec.id,
+                "revises": revises,
+                "journal_status": journal["journal_status"],
+                "journal_keyed": journal["journal_keyed"],
+                "checkpoint_status": journal["checkpoint_status"],
+                "hint": journal["hint"],
+            }
+        return {
+            "valid": True,
+            "reason": None,
+            "decision_id": rec.id,
+            "revises": revises,
+            "journal_status": journal["journal_status"],
+            "journal_keyed": journal["journal_keyed"],
+            "checkpoint_status": journal["checkpoint_status"],
+            "hint": (
+                "Claim is valid at this point in time. Proceed with the external action "
+                "immediately using this decision id as the idempotency key (which prevents "
+                "duplicate execution, not a revocation landing between this check and the "
+                "external call)."
             ),
         }
 
@@ -965,11 +1102,14 @@ def claim_retry(
     user_id: str | None = None,
     agent_id: str | None = None,
 ) -> DecisionRecord:
-    """Atomically verify retry authority + keyed journal and record the retry.
+    """Atomically verify retry authority + keyed journal (and checkpoint) and record the retry.
 
     Always strict, even when ``retry_integrity="warn"``. Only one concurrent caller can
-    claim a given decision's retry; use the returned decision's ``id`` as the execution
-    receipt and idempotency key at any external system.
+    claim a given decision's retry. Treat the returned claim as provisional until
+    :func:`validate_claim` succeeds immediately before acting. Pass the returned
+    decision's ``id`` as an idempotency key at the external system to prevent duplicate
+    execution; an idempotency key does NOT detect a revocation between claim and
+    execution.
     """
     return _revise_decision(
         memory,
@@ -1086,4 +1226,5 @@ __all__ = [
     "record_decision",
     "retry_decision",
     "revoke_retry",
+    "validate_claim",
 ]
