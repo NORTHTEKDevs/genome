@@ -295,6 +295,7 @@ def _journal_report(
     return {
         "status": check.status,
         "detail": check.detail,
+        "checkpoint_status": check.checkpoint_status,
         "affected": [
             {"id": found["id"], "kind": found["operator"], "problem": problem}
             for problem, found in differences

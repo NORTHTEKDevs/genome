@@ -87,6 +87,7 @@ class Memory:
         trust_policy: Any = None,
         journal: Any = None,
         journal_key: bytes | None = None,
+        journal_checkpoint: Any = None,
         decision_key: bytes | None = None,
         retry_integrity: str = "auto",
     ) -> None:
@@ -103,13 +104,23 @@ class Memory:
             from genome.journal import Journal, JournalingStore
 
             if not isinstance(journal, Journal):
-                journal = Journal(journal, key=journal_key)
-            elif journal_key is not None:
-                raise ValueError(
-                    "pass journal_key only with a path; a Journal instance already "
-                    "carries its own key (Journal(path, key=...))"
+                journal = Journal(
+                    journal, key=journal_key, checkpoint=journal_checkpoint
                 )
+            else:
+                if journal_key is not None:
+                    raise ValueError(
+                        "pass journal_key only with a path; a Journal instance already "
+                        "carries its own key (Journal(path, key=...))"
+                    )
+                if journal_checkpoint is not None:
+                    raise ValueError(
+                        "pass journal_checkpoint only with a path; a Journal instance "
+                        "already carries its own checkpoint (Journal(path, checkpoint=...))"
+                    )
             self.store = JournalingStore(self.store, journal)
+        elif journal_checkpoint is not None:
+            raise ValueError("journal_checkpoint requires journal to be set")
 
         # Signs decision records. Falls back to the journal's key, so a keyed
         # journal needs no second secret. See genome.memory.decision_integrity.
@@ -1803,14 +1814,37 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         user_id: str | None = None,
         agent_id: str | None = None,
     ) -> dict[str, Any]:
-        """Read-only check combining retry authority and keyed-journal integrity.
+        """Read-only check combining retry authority, keyed-journal, and checkpoint integrity.
 
-        Always strict (requires a verified keyed journal regardless of
-        retry_integrity). Does not reserve or consume the retry; call claim_retry
-        immediately before an external action.
+        Always strict (requires a verified keyed journal and any configured external
+        checkpoint regardless of retry_integrity). Does not reserve or consume the
+        retry; call claim_retry to record the retry, then validate_claim right before
+        performing an external action.
         """
         from genome.memory.decisions import check_retry_execution as _cre
         return _cre(
+            self, decision_id, actor=actor, retry_token=retry_token,
+            user_id=user_id, agent_id=agent_id,
+        )
+
+    def validate_claim(
+        self,
+        decision_id: str,
+        *,
+        actor: str,
+        retry_token: str | None = None,
+        user_id: str | None = None,
+        agent_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Read-only execution-time check for an already-claimed retry.
+
+        Confirms in one locked read that the claimed decision exists, is still
+        current, has not been revoked, and passes keyed-journal and external
+        checkpoint verification. Identity and retry token are checked first.
+        A revocation can still land between this check and the external action.
+        """
+        from genome.memory.decisions import validate_claim as _vc
+        return _vc(
             self, decision_id, actor=actor, retry_token=retry_token,
             user_id=user_id, agent_id=agent_id,
         )
@@ -1828,11 +1862,13 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
         user_id: str | None = None,
         agent_id: str | None = None,
     ):
-        """Atomically verify retry authority + keyed journal and record one retry.
+        """Atomically verify retry authority + keyed journal (and checkpoint) and record one retry.
 
-        Always strict (requires a verified keyed journal regardless of
-        retry_integrity). Use the returned decision's id as the idempotency key
-        for any external action.
+        Always strict (requires a verified keyed journal and any configured external
+        checkpoint regardless of retry_integrity). Treat the claim as provisional
+        until validate_claim succeeds right before acting. Pass the returned decision's
+        id as an idempotency key to prevent duplicate execution (it does not detect a
+        revocation between claim and execution).
         """
         from genome.memory.decisions import claim_retry as _cr
         return _cr(
@@ -1840,6 +1876,13 @@ If no clean attribute can be extracted, output FACT_TYPE: none and CONFIDENCE: 0
             rationale=rationale, valid_at=valid_at, fact_ids=fact_ids,
             user_id=user_id, agent_id=agent_id,
         )
+
+    def publish_journal_checkpoint(self):
+        """Publish the current journal head to the configured external checkpoint store."""
+        journal = getattr(self.store, "journal", None)
+        if journal is None:
+            raise ValueError("no journal is configured on this Memory instance")
+        return journal.publish_checkpoint()
 
     def verify_journal(self):
         """Check that the journal is unbroken and that the store still matches it.

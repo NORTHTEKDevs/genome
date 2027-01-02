@@ -45,13 +45,14 @@ import json
 import os
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
@@ -60,7 +61,7 @@ if sys.platform == "win32":
 else:
     import fcntl
 
-from genome.errors import ConfigError
+from genome.errors import ConfigError, GenomeError
 from genome.memory.graph import MemoryEdge
 from genome.memory.schema import MemoryRecord
 from genome.memory.store import REMOVED_AT_KEY, MemoryStore
@@ -79,6 +80,172 @@ class JournalCorruptionError(ValueError):
     means an operation in the middle of the log is unreadable, so no replay can
     faithfully reproduce the store.
     """
+
+class CheckpointError(GenomeError):
+    """Raised when an external journal checkpoint cannot be published or read,
+    or when a publish would regress or fork an existing checkpoint."""
+
+
+@dataclass(frozen=True)
+class JournalCheckpoint:
+    """External trust-boundary anchor for a journal's history.
+
+    Stores a ``(seq, line_hash)`` pair outside the store's trust boundary.
+    Strict verification checks that line ``seq`` is still present in the
+    verified journal with hash ``line_hash``, detecting a joint rollback of
+    the database and journal tail while still allowing later appends.
+    """
+
+    seq: int
+    line_hash: str
+
+
+@runtime_checkable
+class JournalCheckpointStore(Protocol):
+    """Operator-configured external checkpoint hook.
+
+    Implementations should store checkpoints outside the store and journal's
+    trust boundary (separate host, append-only object store, KMS/transparency
+    log, etc.) and reject monotonic regressions (``new.seq < existing.seq`` or
+    a different ``line_hash`` at ``new.seq == existing.seq``).
+    """
+
+    def publish(self, checkpoint: JournalCheckpoint) -> None:
+        """Persist ``checkpoint`` externally."""
+        ...
+
+    def load(self) -> JournalCheckpoint | None:
+        """Return the latest published checkpoint, or ``None`` if none exists."""
+        ...
+
+
+class CallbackCheckpointStore:
+    """Adapter wrapping ``publish`` and ``load`` Python callables as a checkpoint store."""
+
+    def __init__(
+        self,
+        *,
+        publish: Callable[[JournalCheckpoint], None],
+        load: Callable[[], JournalCheckpoint | None],
+    ) -> None:
+        if not callable(publish) or not callable(load):
+            raise TypeError("publish and load must both be callable")
+        self._publish = publish
+        self._load = load
+
+    def publish(self, checkpoint: JournalCheckpoint) -> None:
+        self._publish(checkpoint)
+
+    def load(self) -> JournalCheckpoint | None:
+        return self._load()
+
+
+class FileCheckpointStore:
+    """Simple file-backed external checkpoint store with monotonic atomic writes.
+
+    **Trust boundary:** this file MUST live outside the database and journal's
+    trust boundary (for example on a separately managed volume, remote mount,
+    or append-only sink). Storing it next to the SQLite and journal files does
+    not protect against an attacker who can roll back that directory. For
+    production deployments, prefer an external service via
+    :class:`CallbackCheckpointStore` or a custom :class:`JournalCheckpointStore`.
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+
+    def _read_unlocked(self) -> JournalCheckpoint | None:
+        if not self.path.exists():
+            return None
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+        except Exception as exc:
+            raise CheckpointError(
+                f"external checkpoint file could not be read: {exc}",
+                hint="Inspect the external checkpoint store and restore it before retrying.",
+            ) from exc
+        if not isinstance(data, dict):
+            raise CheckpointError("external checkpoint file does not contain a JSON object")
+        seq = data.get("seq")
+        line_hash = data.get("line_hash")
+        if (
+            not isinstance(seq, int)
+            or isinstance(seq, bool)
+            or seq < 1
+            or not isinstance(line_hash, str)
+            or not line_hash
+        ):
+            raise CheckpointError("external checkpoint file has invalid seq or line_hash")
+        return JournalCheckpoint(seq=seq, line_hash=line_hash)
+
+    def load(self) -> JournalCheckpoint | None:
+        with self._lock, _SidecarLock(self.path):
+            return self._read_unlocked()
+
+    def publish(self, checkpoint: JournalCheckpoint) -> None:
+        if (
+            not isinstance(checkpoint, JournalCheckpoint)
+            or not isinstance(checkpoint.seq, int)
+            or isinstance(checkpoint.seq, bool)
+            or checkpoint.seq < 1
+            or not isinstance(checkpoint.line_hash, str)
+            or not checkpoint.line_hash
+        ):
+            raise CheckpointError("checkpoint must have a positive int seq and non-empty line_hash")
+        with self._lock, _SidecarLock(self.path):
+            existing = self._read_unlocked()
+            if existing is not None:
+                if checkpoint.seq < existing.seq:
+                    raise CheckpointError(
+                        f"refusing to regress external checkpoint from seq {existing.seq} "
+                        f"to seq {checkpoint.seq}",
+                        hint="The local journal appears rolled back relative to the external checkpoint.",
+                    )
+                if checkpoint.seq == existing.seq:
+                    if hmac.compare_digest(checkpoint.line_hash, existing.line_hash):
+                        return
+                    raise CheckpointError(
+                        f"refusing to overwrite external checkpoint at seq {existing.seq} "
+                        "with a different line_hash",
+                        hint="The local journal appears forked or rolled back at this sequence.",
+                    )
+            payload = _dumps({"seq": checkpoint.seq, "line_hash": checkpoint.line_hash}) + "\n"
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{self.path.name}.", suffix=".tmp", dir=str(self.path.parent)
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_name, self.path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+
+
+def _coerce_checkpoint(
+    checkpoint: JournalCheckpointStore | str | Path | None,
+) -> JournalCheckpointStore | None:
+    if checkpoint is None:
+        return None
+    if isinstance(checkpoint, (str, Path)):
+        return FileCheckpointStore(checkpoint)
+    if callable(getattr(checkpoint, "publish", None)) and callable(
+        getattr(checkpoint, "load", None)
+    ):
+        return checkpoint
+    raise TypeError(
+        "journal checkpoint must be a path or implement publish(checkpoint) and load(), "
+        f"got {type(checkpoint).__name__}"
+    )
+
 
 
 def _dumps(obj: dict[str, Any]) -> str:
@@ -227,7 +394,13 @@ class Journal:
     verified without one FAILS loudly rather than silently degrading.
     """
 
-    def __init__(self, path: str | Path, *, key: bytes | None = None) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        key: bytes | None = None,
+        checkpoint: JournalCheckpointStore | str | Path | None = None,
+    ) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if key is not None and not isinstance(key, (bytes, bytearray)):
@@ -236,13 +409,73 @@ class Journal:
                 "string key explicitly so the byte representation is unambiguous."
             )
         self._key = bytes(key) if key is not None else None
+        self._checkpoint = _coerce_checkpoint(checkpoint)
         self._lock = threading.Lock()
+
+    @property
+    def checkpoint(self) -> JournalCheckpointStore | None:
+        """The configured external checkpoint store, or None."""
+        return self._checkpoint
+
+    def publish_checkpoint(self) -> JournalCheckpoint | None:
+        """Publish the current journal head to the configured external checkpoint store.
+
+        Useful when enabling an external checkpoint on a store that already has
+        journal lines. Returns ``None`` if the journal is empty.
+        """
+        if self._checkpoint is None:
+            raise ValueError("no external checkpoint store is configured on this journal")
+        with self._lock, _SidecarLock(self.path):
+            last = _last_line(self.path)
+            if last is None:
+                return None
+            line_hash = last.get("line_hash")
+            if not isinstance(line_hash, str) or not line_hash:
+                raise CheckpointError("cannot publish checkpoint: last journal line has no line_hash")
+            cp = JournalCheckpoint(seq=int(last["seq"]), line_hash=line_hash)
+            self._checkpoint.publish(cp)
+            return cp
 
     def append(self, op: dict[str, Any]) -> None:
         with self._lock, _SidecarLock(self.path):
             previous = _last_line(self.path)
             seq = int(previous["seq"]) + 1 if previous else 1
             prev_hash = (previous or {}).get("line_hash") or GENESIS_LINE_HASH
+            if self._checkpoint is not None:
+                # Guard against a rolled-back or forked local journal advancing seq
+                # past an existing external checkpoint and overwriting it.
+                existing = self._checkpoint.load()
+                if existing is None:
+                    if seq > 1:
+                        raise CheckpointError(
+                            f"refusing to append seq {seq}: external checkpoint is missing "
+                            "for a non-empty journal",
+                            hint=(
+                                "Inspect store integrity with verify_journal(), then call "
+                                "publish_journal_checkpoint() to initialize the external checkpoint."
+                            ),
+                        )
+                else:
+                    if seq <= existing.seq:
+                        raise CheckpointError(
+                            f"refusing to append seq {seq} while external checkpoint is "
+                            f"already at seq {existing.seq}",
+                            hint="The local journal appears rolled back relative to the external checkpoint.",
+                        )
+                    if existing.seq == seq - 1:
+                        if not hmac.compare_digest(prev_hash, existing.line_hash):
+                            raise CheckpointError(
+                                f"refusing to append seq {seq}: previous line hash does not "
+                                f"match external checkpoint at seq {existing.seq}",
+                                hint="The local journal appears forked or rewritten relative to the external checkpoint.",
+                            )
+                    else:
+                        ok, detail = _checkpoint_in_lines(Journal.read(self.path), existing)
+                        if not ok:
+                            raise CheckpointError(
+                                f"refusing to append seq {seq}: {detail}",
+                                hint="The local journal does not contain the external checkpoint.",
+                            )
             record = {"seq": seq, **op}
             # Wall-clock of the append, distinct from domain-time valid_from on
             # facts. Knowledge-time queries map an instant onto a sequence via
@@ -257,6 +490,14 @@ class Journal:
                 # a journal that can lose lines the store kept cannot claim to
                 # reproduce it.
                 os.fsync(handle.fileno())
+            if self._checkpoint is not None:
+                # Publish after local journal fsync and before the inner DB write
+                # commits. A crash or outage here leaves the DB uncommitted and the
+                # local journal one line ahead, so strict checks fail closed instead
+                # of allowing a committed write with no external checkpoint.
+                self._checkpoint.publish(
+                    JournalCheckpoint(seq=seq, line_hash=record["line_hash"])
+                )
 
     @staticmethod
     def read(path: str | Path) -> list[dict[str, Any]]:
@@ -845,6 +1086,91 @@ def _replayed_state(path: Path | str) -> dict[str, Any]:
         replayed.close()
 
 
+
+def verify_journal_checkpoint(
+    path: str | Path,
+    checkpoint: JournalCheckpoint,
+    *,
+    key: bytes | None = None,
+) -> tuple[bool, str]:
+    """Verify the journal's hash chain AND that ``checkpoint`` is still in its history.
+
+    Unlike ``verify_journal_integrity(..., expect_last_seq=..., expect_last_hash=...)``,
+    this allows later lines to have been appended after ``checkpoint.seq``. It fails
+    when the journal has been truncated or rolled back past ``checkpoint.seq``, or when
+    line ``checkpoint.seq`` has a different ``line_hash``.
+    """
+    intact, detail = verify_journal_integrity(path, key=key)
+    if not intact:
+        return False, detail
+    lines = Journal.read(path)
+    return _checkpoint_in_lines(lines, checkpoint)
+
+
+def _checkpoint_in_lines(
+    lines: list[dict[str, Any]], checkpoint: JournalCheckpoint
+) -> tuple[bool, str]:
+    last_seq = int(lines[-1]["seq"]) if lines else 0
+    if last_seq < checkpoint.seq:
+        return False, (
+            f"journal ends at seq {last_seq} but external checkpoint requires at least "
+            f"seq {checkpoint.seq}: tail was truncated or rolled back"
+        )
+    entry = lines[checkpoint.seq - 1] if checkpoint.seq <= len(lines) else None
+    if entry is None or entry.get("seq") != checkpoint.seq:
+        return False, (
+            f"journal does not contain seq {checkpoint.seq} required by external checkpoint"
+        )
+    actual_hash = entry.get("line_hash")
+    if not isinstance(actual_hash, str) or not hmac.compare_digest(
+        actual_hash, checkpoint.line_hash
+    ):
+        return False, (
+            f"journal line at seq {checkpoint.seq} does not match external checkpoint hash: "
+            "the journal was rolled back or rewritten"
+        )
+    return True, f"external checkpoint at seq {checkpoint.seq} is present in journal history"
+
+
+def _check_external_checkpoint(
+    journal: Journal, *, lines: list[dict[str, Any]] | None = None
+) -> tuple[str, str | None]:
+    """Evaluate the configured external checkpoint store against ``journal``.
+
+    Returns ``(checkpoint_status, detail)`` where ``checkpoint_status`` is one of
+    ``"not_configured"``, ``"verified"``, ``"missing"``, ``"mismatch"``, or
+    ``"unreachable"``.
+    """
+    store = getattr(journal, "_checkpoint", None)
+    if store is None:
+        return "not_configured", None
+    try:
+        cp = store.load()
+    except Exception as exc:
+        return "unreachable", f"external checkpoint could not be read: {exc}"
+    if cp is None:
+        return (
+            "missing",
+            "external checkpoint is configured but no checkpoint is present",
+        )
+    if (
+        not isinstance(cp, JournalCheckpoint)
+        or not isinstance(cp.seq, int)
+        or isinstance(cp.seq, bool)
+        or cp.seq < 1
+        or not isinstance(cp.line_hash, str)
+        or not cp.line_hash
+    ):
+        return "unreachable", "external checkpoint returned an invalid checkpoint record"
+    if lines is None:
+        try:
+            lines = Journal.read(journal.path)
+        except Exception as exc:
+            return "mismatch", f"journal could not be read for checkpoint check: {exc}"
+    ok, detail = _checkpoint_in_lines(lines, cp)
+    return ("verified", None) if ok else ("mismatch", detail)
+
+
 @dataclass(frozen=True)
 class JournalCheck:
     """The result of ``Memory.verify_journal``.
@@ -869,6 +1195,8 @@ class JournalCheck:
     """Stored records that differ from what was journaled."""
     unexpected: int = 0
     """Stored records the journal never saw."""
+    checkpoint_status: str = "not_configured"
+    """External checkpoint status: not_configured, verified, missing, mismatch, unreachable, or unverified."""
 
 
 _CHECK_ATTEMPTS = 4
@@ -884,7 +1212,24 @@ def check_journal(memory: Any) -> tuple[JournalCheck, list[tuple[str, dict[str, 
     journal = getattr(memory.store, "journal", None)
     if journal is None:
         return JournalCheck("not_configured", "no journal is configured"), []
+    has_checkpoint = getattr(journal, "_checkpoint", None) is not None
+    unverified_cp = "unverified" if has_checkpoint else "not_configured"
     if _last_line(journal.path) is None:
+        if has_checkpoint:
+            cp_status, cp_detail = _check_external_checkpoint(journal, lines=[])
+            if cp_status in ("mismatch", "unreachable"):
+                return JournalCheck("failed", cp_detail or "external checkpoint failed", checkpoint_status=cp_status), []
+            if memory.store.count() == 0:
+                return JournalCheck(
+                    "inconclusive",
+                    "the journal and the store are empty; no external checkpoint is present",
+                    checkpoint_status=cp_status,
+                ), []
+            return JournalCheck(
+                "failed",
+                "the journal is empty, but the store is not",
+                checkpoint_status=cp_status,
+            ), []
         if memory.store.count() == 0:
             return JournalCheck("inconclusive", "the journal and the store are empty"), []
         return JournalCheck(
@@ -905,23 +1250,58 @@ def check_journal(memory: Any) -> tuple[JournalCheck, list[tuple[str, dict[str, 
         seq = _last_seq_in_file(journal.path)
         intact, detail = verify_journal_integrity(journal.path, key=journal._key)
         if not intact:
-            return JournalCheck("failed", detail.replace(str(journal.path), "file")), []
+            return JournalCheck(
+                "failed",
+                detail.replace(str(journal.path), "file"),
+                checkpoint_status=unverified_cp,
+            ), []
         try:
             journaled = _replayed_state(journal.path)
         except Exception as exc:  # the file can hold anything; the answer is the same
             return JournalCheck(
-                "failed", f"the journal could not be replayed ({type(exc).__name__})"
+                "failed",
+                f"the journal could not be replayed ({type(exc).__name__})",
+                checkpoint_status=unverified_cp,
             ), []
         stored = _canonical_state(memory)
         if _comparable(journaled) == _comparable(stored):
             if detail.startswith(_UNCHAINED):
-                return JournalCheck("inconclusive", f"{detail}; the store matches it"), []
+                return JournalCheck(
+                    "inconclusive",
+                    f"{detail}; the store matches it",
+                    checkpoint_status=unverified_cp,
+                ), []
+            if has_checkpoint:
+                cp_status, cp_detail = _check_external_checkpoint(journal)
+                if cp_status != "verified":
+                    return JournalCheck(
+                        "failed",
+                        cp_detail or f"external checkpoint check failed ({cp_status})",
+                        checkpoint_status=cp_status,
+                    ), []
+                return JournalCheck(
+                    "verified",
+                    f"{detail}; the store matches it; external checkpoint verified",
+                    checkpoint_status="verified",
+                ), []
             return JournalCheck("verified", f"{detail}; the store matches it"), []
         if seq == last_seq == _last_seq_in_file(journal.path):
-            return _mismatch(journaled, stored)
+            check_out, diffs = _mismatch(journaled, stored)
+            if has_checkpoint:
+                check_out = JournalCheck(
+                    check_out.status,
+                    check_out.detail,
+                    missing=check_out.missing,
+                    changed=check_out.changed,
+                    unexpected=check_out.unexpected,
+                    checkpoint_status=unverified_cp,
+                )
+            return check_out, diffs
         last_seq = seq
     return JournalCheck(
-        "inconclusive", "the store was being written to while it was checked; try again"
+        "inconclusive",
+        "the store was being written to while it was checked; try again",
+        checkpoint_status=unverified_cp,
     ), []
 
 
@@ -955,16 +1335,26 @@ def _mismatch(
 
 
 def journal_from_env() -> dict[str, Any]:
-    """``Memory`` arguments from GENOME_JOURNAL and GENOME_JOURNAL_KEY, for the servers."""
-    path, key = os.environ.get("GENOME_JOURNAL"), os.environ.get("GENOME_JOURNAL_KEY")
+    """``Memory`` arguments from GENOME_JOURNAL, GENOME_JOURNAL_KEY, and GENOME_JOURNAL_CHECKPOINT."""
+    path = os.environ.get("GENOME_JOURNAL")
+    key = os.environ.get("GENOME_JOURNAL_KEY")
+    checkpoint = os.environ.get("GENOME_JOURNAL_CHECKPOINT")
     if not path:
         if key:
             raise ConfigError(
                 "GENOME_JOURNAL_KEY is set but GENOME_JOURNAL is not",
                 hint="Set GENOME_JOURNAL to the journal file's path.",
             )
+        if checkpoint:
+            raise ConfigError(
+                "GENOME_JOURNAL_CHECKPOINT is set but GENOME_JOURNAL is not",
+                hint="Set GENOME_JOURNAL to the journal file's path.",
+            )
         return {}
-    return {
+    out: dict[str, Any] = {
         "journal": str(Path(path).expanduser()),
         "journal_key": os.fsencode(key) if key else None,
     }
+    if checkpoint:
+        out["journal_checkpoint"] = str(Path(checkpoint).expanduser())
+    return out

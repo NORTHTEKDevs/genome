@@ -5,6 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **Execution-time claim validation (`validate_claim`)** across Python (sync/async),
+  MCP (`validate_claim`), HTTP (`POST /v1/decisions/{id}/validate-claim`), and the
+  TypeScript SDK (`validateClaim`). Confirms in one locked read that an existing
+  claimed retry still exists, is still current, has not been revoked, and passes
+  keyed-journal and configured external-checkpoint verification (checking identity
+  and retry token first).
+- **Optional external journal checkpoint hook** (`JournalCheckpoint`,
+  `JournalCheckpointStore`, `CallbackCheckpointStore`, `FileCheckpointStore`,
+  `Memory(..., journal_checkpoint=...)`, `Memory.publish_journal_checkpoint()`,
+  and `GENOME_JOURNAL_CHECKPOINT` on the MCP/HTTP servers). Publishes
+  `(seq, line_hash)` externally after local journal fsync and before the inner DB
+  write commits, and verifies history membership on every strict check. Fails closed
+  with `checkpoint_missing`, `checkpoint_mismatch`, or `checkpoint_unreachable`,
+  and surfaces `checkpoint_status` in `check_retry_execution`, `validate_claim`,
+  MCP `claim_retry`, `decision_audit`, and `verify_journal`. Default behavior is
+  unchanged when no checkpoint is configured.
+- **Standalone retry-integrity example and regression tests**
+  (`examples/retry_integrity_cases.py` and
+  `tests/test_claim_validation_and_checkpoints.py`) covering concurrent claim/revoke
+  races, revoke-after-claim, changed digests, absent/unreachable checkpoints, and
+  joint database + journal rollback.
+
+### Changed
+
+- Clarified across docstrings, MCP tool descriptions, HTTP docs, TypeScript SDK,
+  and README that passing a claimed decision `id` as an idempotency key only
+  prevents duplicate execution at the external system and does not detect a
+  revocation between claim and execution; a revocation can also still land between
+  `validate_claim` returning and the external call executing.
+
 ## [1.4.0] - 2027-01-01
 
 ### Added

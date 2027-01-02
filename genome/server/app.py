@@ -110,6 +110,7 @@ from genome.server.models import (
     SearchRequest,
     SynthesizeRequest,
     UpdateRequest,
+    ValidateClaimOut,
 )
 
 
@@ -820,16 +821,36 @@ def create_app(memory: Memory | None = None):
         dependencies=[Depends(require_api_key)],
     )
     def check_retry_execution(decision_id: str, req: RetryExecutionCheckRequest):
-        """Read-only check combining retry authority and keyed-journal integrity.
+        """Read-only check combining retry authority, keyed-journal, and checkpoint integrity.
 
-        Always strict: requires a verified keyed journal regardless of
-        GENOME_RETRY_INTEGRITY. Uses POST so retry_token stays out of URLs/logs.
-        Does not reserve the retry; call /retry-claim before an external action.
+        Always strict: requires a verified keyed journal (and any configured external
+        checkpoint) regardless of GENOME_RETRY_INTEGRITY. Uses POST so retry_token
+        stays out of URLs/logs. Does not reserve the retry; call /retry-claim to
+        record the retry and /validate-claim immediately before an external action.
         """
         _require_scope(req.user_id, req.agent_id)
         with _decision_errors():
             result = _memory().check_retry_execution(decision_id, **req.model_dump())
         return RetryExecutionCheckOut.model_validate(result)
+
+    @app.post(
+        "/v1/decisions/{decision_id}/validate-claim",
+        response_model=ValidateClaimOut,
+        dependencies=[Depends(require_api_key)],
+    )
+    def validate_claim(decision_id: str, req: RetryExecutionCheckRequest):
+        """Read-only execution-time check for an already-claimed retry.
+
+        Confirms in one locked read that the claimed decision exists, is still
+        current, has not been revoked, and passes keyed-journal and configured
+        external-checkpoint verification. Uses POST so retry_token stays out of
+        URLs/logs. A revocation can still land between this check and the external
+        action; an idempotency key only prevents duplicate execution.
+        """
+        _require_scope(req.user_id, req.agent_id)
+        with _decision_errors():
+            result = _memory().validate_claim(decision_id, **req.model_dump())
+        return ValidateClaimOut.model_validate(result)
 
     @app.post(
         "/v1/decisions/{decision_id}/retry-claim",
@@ -838,11 +859,14 @@ def create_app(memory: Memory | None = None):
         dependencies=[Depends(require_api_key)],
     )
     def claim_retry(decision_id: str, req: ClaimRetryRequest):
-        """Atomically verify retry authority + keyed-journal integrity and record one retry.
+        """Atomically verify retry authority + keyed-journal (and checkpoint) and record one retry.
 
         Always strict: 403 unless the caller holds retry authority (and token) AND the
-        keyed journal verifies. Only one concurrent caller can claim a decision's retry.
-        Use the returned decision id as the idempotency key for any external action.
+        keyed journal (and any configured external checkpoint) verifies. Only one
+        concurrent caller can claim a decision's retry. Treat the claim as provisional
+        until /validate-claim returns valid=true right before acting. Pass the
+        returned decision id as an idempotency key to prevent duplicate execution
+        (it does not detect a revocation between claim and execution).
         """
         _require_scope(req.user_id, req.agent_id)
         with _decision_errors():

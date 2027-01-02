@@ -434,12 +434,13 @@ def check_retry_execution(
     )] = "",
     user_id: UserId = "default",
 ) -> str:
-    """Check retry permission and keyed-journal integrity together without changing anything.
+    """Check retry permission, keyed-journal, and external checkpoint integrity without changing anything.
 
-    Read-only and always strict: requires a verified keyed journal even when
-    GENOME_RETRY_INTEGRITY is "warn". Returns JSON with allowed, reason,
-    journal_status, journal_keyed, and hint. Does not reserve the retry; call
-    claim_retry immediately before performing an external action.
+    Read-only and always strict: requires a verified keyed journal (and any
+    configured external checkpoint) even when GENOME_RETRY_INTEGRITY is "warn".
+    Returns JSON with allowed, reason, journal_status, journal_keyed,
+    checkpoint_status, and hint. Does not reserve the retry; call claim_retry to
+    record the retry, then validate_claim right before acting.
     """
     decision_id = decision_id.strip()
     actor = actor.strip()
@@ -481,12 +482,14 @@ def claim_retry(
     )] = "",
     user_id: UserId = "default",
 ) -> str:
-    """Atomically verify retry permission + keyed-journal integrity and record one retry.
+    """Atomically verify retry permission + keyed-journal (and checkpoint) integrity and record one retry.
 
-    Always strict: requires a verified keyed journal. Only one concurrent caller can
-    succeed. Perform an external action ONLY when this returns allowed=true, and pass
-    idempotency_key (the new decision id) to the external system. If refused, stop and
-    follow hint.
+    Always strict: requires a verified keyed journal and any configured external
+    checkpoint. Only one concurrent caller can succeed. Treat the returned claim as
+    provisional: call validate_claim on the returned decision id immediately before
+    acting and stop unless valid=true. Pass idempotency_key to prevent duplicate
+    execution; an idempotency key does NOT detect a revocation between claim and
+    execution. If refused, stop and follow hint.
     """
     decision_id = decision_id.strip()
     actor = actor.strip()
@@ -508,10 +511,16 @@ def claim_retry(
     except MemoryNotFoundError:
         return no_decision(decision_id, user_id)
     except RetryAuthorityError as exc:
+        cp_status = (
+            exc.reason.removeprefix("checkpoint_")
+            if exc.reason in ("checkpoint_missing", "checkpoint_mismatch", "checkpoint_unreachable")
+            else None
+        )
         return json.dumps(
             {
                 "allowed": False,
                 "reason": exc.reason,
+                "checkpoint_status": cp_status,
                 "error": explained(exc),
                 "hint": exc.hint,
             },
@@ -519,19 +528,72 @@ def claim_retry(
         )
     except ValueError as exc:
         return json.dumps({"allowed": False, "error": explained(exc)}, ensure_ascii=False)
+    journal = getattr(memory().store, "journal", None)
+    cp_status = (
+        "verified"
+        if journal is not None and getattr(journal, "_checkpoint", None) is not None
+        else "not_configured"
+    )
     return json.dumps(
         {
             "allowed": True,
             "idempotency_key": decision.id,
+            "checkpoint_status": cp_status,
             "decision": decision_to_dict(decision),
             "next_step": (
-                f"Proceed with the external action using idempotency_key {decision.id!r}. "
+                f"Call validate_claim(decision_id={decision.id!r}, actor={actor!r}) "
+                "immediately before acting and stop unless valid=true. Pass "
+                f"idempotency_key {decision.id!r} to prevent duplicate execution "
+                "(it does not detect a revocation between claim and execution). "
                 f"Inspect later with audit_decision(decision_id={decision.id!r})."
             ),
         },
         ensure_ascii=False,
         default=str,
     )
+
+
+@mcp.tool()
+def validate_claim(
+    decision_id: DecisionId,
+    actor: Annotated[str, Field(
+        description="Who holds the claim. Must match the decision's retry_authority, if it "
+        "names one. Only give a name you are acting for."
+    )],
+    retry_token: Annotated[str, Field(
+        description="The secret issued with the first decision, if there was one."
+    )] = "",
+    user_id: UserId = "default",
+) -> str:
+    """Validate an already-claimed retry right before performing an external action.
+
+    Read-only and always strict: confirms in one locked read that decision_id exists,
+    is a claimed retry (not an initial decision), is still current, has not been
+    revoked, and passes keyed-journal and configured external-checkpoint verification.
+    Call this immediately before acting and STOP unless valid=true. Note: a revocation
+    can still land between this check and the external action; an idempotency key only
+    prevents duplicate execution.
+    """
+    decision_id = decision_id.strip()
+    actor = actor.strip()
+    if not actor:
+        return json.dumps({
+            "valid": False,
+            "reason": "invalid_actor",
+            "hint": "Provide actor, the name of whoever holds the claimed retry.",
+        })
+    try:
+        result = memory().validate_claim(
+            decision_id,
+            actor=actor,
+            retry_token=retry_token.strip() or None,
+            user_id=user_id,
+        )
+    except MemoryNotFoundError:
+        return no_decision(decision_id, user_id)
+    except ValueError as exc:
+        return json.dumps({"valid": False, "error": explained(exc)}, ensure_ascii=False)
+    return json.dumps(result, ensure_ascii=False)
 
 
 @mcp.tool()
@@ -795,7 +857,8 @@ def client_config() -> dict:
     # without these variables unless the config carries them.
     env = {
         name: str(Path(value).expanduser().resolve())
-        for name in ("GENOME_MCP_DB", "GENOME_JOURNAL") if (value := os.environ.get(name))
+        for name in ("GENOME_MCP_DB", "GENOME_JOURNAL", "GENOME_JOURNAL_CHECKPOINT")
+        if (value := os.environ.get(name))
     }
     if policy := os.environ.get("GENOME_RETRY_INTEGRITY"):
         env["GENOME_RETRY_INTEGRITY"] = policy
